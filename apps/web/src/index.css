@@ -1,0 +1,21 @@
+@import './styles/tokens.css';
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body {
+    background-color: var(--df-bg);
+    color: var(--df-text);
+    font-family: var(--df-font-sans);
+    -webkit-font-smoothing: antialiased;
+    min-height: 100%;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--df-focus-ring);
+    outline-offset: 2px;
+  }
+}
