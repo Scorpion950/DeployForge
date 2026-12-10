@@ -9,7 +9,7 @@ This folder contains a beginner-friendly Terraform configuration that provisions
 - **Internet Gateway** (`DeployForge-igw`) attached to the VPC
 - **Public Route Table** (`DeployForge-public-rt`) and subnet association routing `0.0.0.0/0` to the Internet Gateway
 - **Security Group** (`DeployForge-web-sg`) allowing inbound HTTP on TCP port `80` from `var.allowed_http_cidr` (default `0.0.0.0/0`) and disallowing inbound SSH (`22`) and RDP (`3389`)
-- **EC2 Instance** (`DeployForge-web-server`, default `t3.micro`) using the latest Amazon Linux 2023 AMI discovered via Terraform data sources and bootstrapped with `user_data` to install and start Nginx
+- **EC2 Instance** (`DeployForge-web-server`, `c7i-flex.large`) using the latest Amazon Linux 2023 AMI discovered via Terraform data sources and bootstrapped with `user_data` to install and start Nginx
 
 ## Files
 
@@ -58,7 +58,7 @@ terraform plan
 To override defaults (for example, restricting HTTP access to your own IP CIDR):
 
 ```bash
-terraform plan -var="allowed_http_cidr=203.0.113.10/32" -var="instance_type=t3.micro"
+terraform plan -var="allowed_http_cidr=203.0.113.10/32"
 ```
 
 ### 4. Apply the configuration
