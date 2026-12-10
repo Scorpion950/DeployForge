@@ -106,6 +106,14 @@ resource "aws_security_group" "web" {
     cidr_blocks = [var.allowed_http_cidr]
   }
 
+  ingress {
+    description = "Jenkins UI from my computer"
+    from_port   = 8080
+    to_port     = 8080
+    protocol    = "tcp"
+    cidr_blocks = ["103.197.75.135/32"]
+  }
+
   egress {
     description = "Allow outbound traffic for package installation and updates"
     from_port   = 0
