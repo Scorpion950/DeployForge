@@ -4,6 +4,8 @@
 !.env.example
 *.pem
 *.key
+/.local-secrets/
+/.local-tools/
 terraform.tfstate
 terraform.tfstate.*
 .terraform/

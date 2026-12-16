@@ -13,29 +13,68 @@ enum Role {
   DEVELOPER
 }
 
+enum AppFramework {
+  REACT_VITE
+  NODE_SERVICE
+  DOCKERFILE
+}
+
+enum DeployTarget {
+  LOCAL
+  AWS
+}
+
+enum PreparedDeploymentStatus {
+  PREPARED
+}
+
+enum DeploymentRunStatus {
+  QUEUED
+  VALIDATING
+  READY_FOR_BUILD
+  FAILED
+  CANCELLED
+}
+
+enum DeploymentEventLevel {
+  INFO
+  WARN
+  ERROR
+}
+
+enum DeploymentOutboxStatus {
+  PENDING
+  PUBLISHED
+}
+
 model User {
-  id           String    @id @default(uuid()) @db.Uuid
-  email        String    @unique
-  displayName  String    @map("display_name")
-  passwordHash String    @map("password_hash")
-  role         Role      @default(DEVELOPER)
-  createdAt    DateTime  @default(now()) @map("created_at")
-  updatedAt    DateTime  @updatedAt @map("updated_at")
-  sessions     Session[]
-  projects     Project[]
+  id                  String               @id @default(uuid()) @db.Uuid
+  email               String               @unique
+  displayName         String               @map("display_name")
+  passwordHash        String               @map("password_hash")
+  role                Role                 @default(DEVELOPER)
+  createdAt           DateTime             @default(now()) @map("created_at")
+  updatedAt           DateTime             @updatedAt @map("updated_at")
+  sessions            Session[]
+  projects            Project[]
+  githubConnection    GitHubConnection?
+  githubOAuthStates   GitHubOAuthState[]
+  preparedDeployments PreparedDeployment[]
+  deploymentRuns      DeploymentRun[]
 
   @@map("users")
 }
 
 model Session {
-  id          String    @id @default(uuid()) @db.Uuid
-  tokenDigest String    @unique @map("token_digest")
-  csrfToken   String    @map("csrf_token")
-  userId      String    @map("user_id") @db.Uuid
-  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  expiresAt   DateTime  @map("expires_at")
-  revokedAt   DateTime? @map("revoked_at")
-  createdAt   DateTime  @default(now()) @map("created_at")
+  id                String             @id @default(uuid()) @db.Uuid
+  tokenDigest       String             @unique @map("token_digest")
+  csrfToken         String             @map("csrf_token")
+  userId            String             @map("user_id") @db.Uuid
+  user              User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt         DateTime           @map("expires_at")
+  revokedAt         DateTime?          @map("revoked_at")
+  createdAt         DateTime           @default(now()) @map("created_at")
+  githubOAuthStates GitHubOAuthState[]
 
   @@index([userId])
   @@index([expiresAt])
@@ -43,17 +82,253 @@ model Session {
 }
 
 model Project {
-  id          String   @id @default(uuid()) @db.Uuid
-  ownerId     String   @map("owner_id") @db.Uuid
-  owner       User     @relation(fields: [ownerId], references: [id], onDelete: Cascade)
-  name        String
-  slug        String
-  description String   @default("")
-  createdAt   DateTime @default(now()) @map("created_at")
-  updatedAt   DateTime @updatedAt @map("updated_at")
+  id                  String               @id @default(uuid()) @db.Uuid
+  ownerId             String               @map("owner_id") @db.Uuid
+  owner               User                 @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  name                String
+  slug                String
+  description         String               @default("")
+  createdAt           DateTime             @default(now()) @map("created_at")
+  updatedAt           DateTime             @updatedAt @map("updated_at")
+  repository          ProjectRepository?
+  appConfigs          ApplicationConfig[]
+  variables           ProjectVariable[]
+  preparedDeployments PreparedDeployment[]
+  deploymentRuns      DeploymentRun[]
+  githubOAuthStates   GitHubOAuthState[]
 
   @@unique([ownerId, slug])
   @@unique([ownerId, name])
   @@index([ownerId, updatedAt])
   @@map("projects")
+}
+
+model GitHubConnection {
+  id                    String              @id @default(uuid()) @db.Uuid
+  userId                String              @unique @map("user_id") @db.Uuid
+  user                  User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  githubUserId          String              @map("github_user_id")
+  githubLogin           String              @map("github_login")
+  accessTokenEncrypted  String              @map("access_token_encrypted")
+  refreshTokenEncrypted String?             @map("refresh_token_encrypted")
+  tokenExpiresAt        DateTime?           @map("token_expires_at")
+  refreshTokenExpiresAt DateTime?           @map("refresh_token_expires_at")
+  revokedAt             DateTime?           @map("revoked_at")
+  createdAt             DateTime            @default(now()) @map("created_at")
+  updatedAt             DateTime            @updatedAt @map("updated_at")
+  repositories          ProjectRepository[]
+
+  @@index([githubUserId])
+  @@map("github_connections")
+}
+
+model GitHubOAuthState {
+  id                    String    @id @default(uuid()) @db.Uuid
+  stateDigest           String    @unique @map("state_digest")
+  codeVerifierEncrypted String    @map("code_verifier_encrypted")
+  userId                String    @map("user_id") @db.Uuid
+  user                  User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sessionId             String    @map("session_id") @db.Uuid
+  session               Session   @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  projectId             String    @map("project_id") @db.Uuid
+  project               Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  expiresAt             DateTime  @map("expires_at")
+  usedAt                DateTime? @map("used_at")
+  createdAt             DateTime  @default(now()) @map("created_at")
+
+  @@index([userId, projectId])
+  @@index([expiresAt])
+  @@map("github_oauth_states")
+}
+
+model ProjectRepository {
+  id                String            @id @default(uuid()) @db.Uuid
+  projectId         String            @unique @map("project_id") @db.Uuid
+  project           Project           @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  connectionId      String?           @map("connection_id") @db.Uuid
+  connection        GitHubConnection? @relation(fields: [connectionId], references: [id], onDelete: SetNull)
+  installationId    String            @map("installation_id")
+  githubRepoId      String            @map("github_repo_id")
+  ownerLogin        String            @map("owner_login")
+  repoName          String            @map("repo_name")
+  fullName          String            @map("full_name")
+  htmlUrl           String            @map("html_url")
+  isPrivate         Boolean           @map("is_private")
+  defaultBranch     String            @map("default_branch")
+  selectedBranch    String            @map("selected_branch")
+  resolvedCommitSha String            @map("resolved_commit_sha")
+  shaResolvedAt     DateTime          @map("sha_resolved_at")
+  createdAt         DateTime          @default(now()) @map("created_at")
+  updatedAt         DateTime          @updatedAt @map("updated_at")
+
+  @@index([githubRepoId])
+  @@map("project_repositories")
+}
+
+model ApplicationConfig {
+  id              String       @id @default(uuid()) @db.Uuid
+  projectId       String       @map("project_id") @db.Uuid
+  project         Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  target          DeployTarget
+  version         Int          @default(1)
+  framework       AppFramework
+  repoRoot        String       @default(".") @map("repo_root")
+  buildCommand    String?      @map("build_command")
+  outputDirectory String?      @map("output_directory")
+  startCommand    String?      @map("start_command")
+  containerPort   Int?         @map("container_port")
+  dockerfilePath  String?      @map("dockerfile_path")
+  healthCheckPath String?      @map("health_check_path")
+  createdAt       DateTime     @default(now()) @map("created_at")
+  updatedAt       DateTime     @updatedAt @map("updated_at")
+
+  @@unique([projectId, target])
+  @@index([projectId])
+  @@map("application_configs")
+}
+
+model ProjectVariable {
+  id             String                    @id @default(uuid()) @db.Uuid
+  projectId      String                    @map("project_id") @db.Uuid
+  project        Project                   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  target         DeployTarget
+  key            String
+  isSecret       Boolean                   @default(false) @map("is_secret")
+  plainValue     String?                   @map("plain_value")
+  encryptedValue String?                   @map("encrypted_value")
+  version        Int                       @default(1)
+  createdAt      DateTime                  @default(now()) @map("created_at")
+  updatedAt      DateTime                  @updatedAt @map("updated_at")
+  revisions      ProjectVariableRevision[]
+
+  @@unique([projectId, target, key])
+  @@index([projectId, target])
+  @@map("project_variables")
+}
+
+model ProjectVariableRevision {
+  id             String          @id @default(uuid()) @db.Uuid
+  variableId     String          @map("variable_id") @db.Uuid
+  variable       ProjectVariable @relation(fields: [variableId], references: [id], onDelete: Cascade)
+  projectId      String          @map("project_id") @db.Uuid
+  target         DeployTarget
+  key            String
+  isSecret       Boolean         @map("is_secret")
+  plainValue     String?         @map("plain_value")
+  encryptedValue String?         @map("encrypted_value")
+  version        Int
+  createdAt      DateTime        @default(now()) @map("created_at")
+
+  @@unique([projectId, target, key, version])
+  @@index([variableId])
+  @@map("project_variable_revisions")
+}
+
+model PreparedDeployment {
+  id                String                   @id @default(uuid()) @db.Uuid
+  projectId         String                   @map("project_id") @db.Uuid
+  project           Project                  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  requestedByUserId String                   @map("requested_by_user_id") @db.Uuid
+  requestedBy       User                     @relation(fields: [requestedByUserId], references: [id], onDelete: Cascade)
+  idempotencyKey    String                   @map("idempotency_key")
+  target            DeployTarget
+  status            PreparedDeploymentStatus @default(PREPARED)
+  installationId    String?                  @map("installation_id")
+  githubRepoId      String                   @map("github_repo_id")
+  repoFullName      String                   @map("repo_full_name")
+  branch            String
+  commitSha         String                   @map("commit_sha")
+  configVersion     Int                      @map("config_version")
+  configSnapshot    Json                     @map("config_snapshot")
+  variableRefs      Json                     @map("variable_refs")
+  createdAt         DateTime                 @default(now()) @map("created_at")
+  runs              DeploymentRun[]
+
+  @@unique([projectId, idempotencyKey])
+  @@index([projectId, createdAt])
+  @@map("prepared_deployments")
+}
+
+model DeploymentRun {
+  id                   String              @id @default(uuid()) @db.Uuid
+  projectId            String              @map("project_id") @db.Uuid
+  project              Project             @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  preparedDeploymentId String              @map("prepared_deployment_id") @db.Uuid
+  preparedDeployment   PreparedDeployment  @relation(fields: [preparedDeploymentId], references: [id], onDelete: Cascade)
+  requestedByUserId    String              @map("requested_by_user_id") @db.Uuid
+  requestedBy          User                @relation(fields: [requestedByUserId], references: [id], onDelete: Cascade)
+  retryOfRunId         String?             @map("retry_of_run_id") @db.Uuid
+  retryOfRun           DeploymentRun?      @relation("DeploymentRunRetries", fields: [retryOfRunId], references: [id], onDelete: SetNull)
+  retries              DeploymentRun[]     @relation("DeploymentRunRetries")
+  idempotencyKey       String              @map("idempotency_key")
+  target               DeployTarget
+  status               DeploymentRunStatus @default(QUEUED)
+  installationId       String?             @map("installation_id")
+  githubRepoId         String              @map("github_repo_id")
+  repoFullName         String              @map("repo_full_name")
+  branch               String
+  commitSha            String              @map("commit_sha")
+  configVersion        Int                 @map("config_version")
+  configSnapshot       Json                @map("config_snapshot")
+  variableRefs         Json                @map("variable_refs")
+  attemptNumber        Int                 @default(0) @map("attempt_number")
+  maxAttempts          Int                 @default(3) @map("max_attempts")
+  claimToken           String?             @map("claim_token")
+  leaseExpiresAt       DateTime?           @map("lease_expires_at")
+  cancelRequestedAt    DateTime?           @map("cancel_requested_at")
+  failureCode          String?             @map("failure_code")
+  failureMessage       String?             @map("failure_message")
+  failureRetryable     Boolean?            @map("failure_retryable")
+  handoffSummary       Json?               @map("handoff_summary")
+  queuedAt             DateTime            @default(now()) @map("queued_at")
+  startedAt            DateTime?           @map("started_at")
+  readyForBuildAt      DateTime?           @map("ready_for_build_at")
+  finishedAt           DateTime?           @map("finished_at")
+  cancelledAt          DateTime?           @map("cancelled_at")
+  createdAt            DateTime            @default(now()) @map("created_at")
+  updatedAt            DateTime            @updatedAt @map("updated_at")
+  events               DeploymentEvent[]
+  outboxEntries        DeploymentOutbox[]
+
+  @@unique([projectId, idempotencyKey])
+  @@index([projectId, createdAt])
+  @@index([projectId, target, status])
+  @@map("deployment_runs")
+}
+
+model DeploymentEvent {
+  id              String               @id @default(uuid()) @db.Uuid
+  seq             Int                  @unique @default(autoincrement())
+  deploymentRunId String               @map("deployment_run_id") @db.Uuid
+  deploymentRun   DeploymentRun        @relation(fields: [deploymentRunId], references: [id], onDelete: Cascade)
+  type            String
+  level           DeploymentEventLevel @default(INFO)
+  status          DeploymentRunStatus
+  attemptNumber   Int                  @default(0) @map("attempt_number")
+  message         String
+  metadata        Json?
+  createdAt       DateTime             @default(now()) @map("created_at")
+
+  @@index([deploymentRunId, seq])
+  @@map("deployment_events")
+}
+
+model DeploymentOutbox {
+  id              String                 @id @default(uuid()) @db.Uuid
+  deploymentRunId String                 @map("deployment_run_id") @db.Uuid
+  deploymentRun   DeploymentRun          @relation(fields: [deploymentRunId], references: [id], onDelete: Cascade)
+  jobId           String                 @unique @map("job_id")
+  jobName         String                 @map("job_name")
+  payload         Json
+  status          DeploymentOutboxStatus @default(PENDING)
+  publishAttempts Int                    @default(0) @map("publish_attempts")
+  lastError       String?                @map("last_error")
+  nextAttemptAt   DateTime               @default(now()) @map("next_attempt_at")
+  publishedAt     DateTime?              @map("published_at")
+  createdAt       DateTime               @default(now()) @map("created_at")
+  updatedAt       DateTime               @updatedAt @map("updated_at")
+
+  @@index([status, nextAttemptAt])
+  @@index([deploymentRunId])
+  @@map("deployment_outbox")
 }

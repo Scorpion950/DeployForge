@@ -4,6 +4,10 @@
 .env
 .env.*
 !.env.example
+.local-secrets
+.local-tools
+*.pem
+*.key
 terraform/.terraform
 coverage
 test-results

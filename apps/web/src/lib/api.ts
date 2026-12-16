@@ -1,17 +1,38 @@
 import {
   type ApiErrorResponseDto,
+  type ApplicationConfigDto,
   type AuthSessionResponseDto,
   type CreateProjectInput,
   CSRF_HEADER_NAME,
   type CsrfResponseDto,
   DEFAULT_API_BASE_URL,
+  type DeploymentRunDetailResponseDto,
+  type DeploymentRunDto,
+  type DeploymentRunListResponseDto,
+  type DeployTarget,
+  type GitHubAuthorizeResponseDto,
+  type GitHubBranchListResponseDto,
+  type GitHubIntegrationStatusDto,
+  type GitHubRepositoryListResponseDto,
   type LoginInput,
   type MessageResponseDto,
+  type PrepareDeploymentInput,
+  type PreparedDeploymentDto,
+  type PreparedDeploymentListResponseDto,
+  type ProjectConfigWorkspaceDto,
   type ProjectDto,
   type ProjectListResponseDto,
+  type ProjectRepositoryDto,
+  type ProjectVariableDto,
+  type QueueDeploymentInput,
+  type RetryDeploymentRunInput,
+  type SaveAppConfigInput,
+  type SelectRepositoryInput,
   type SignupInput,
   type UpdateAccountInput,
+  type UpdateBranchInput,
   type UpdateProjectInput,
+  type UpsertVariableInput,
   type UserDto,
 } from '@deployforge/contracts';
 
@@ -26,6 +47,7 @@ export class ApiClientError extends Error {
   readonly statusCode: number;
   readonly code: string;
   readonly errors?: Array<{ field: string; message: string }>;
+  readonly details?: Record<string, unknown>;
 
   constructor(payload: ApiErrorResponseDto) {
     super(payload.message);
@@ -33,6 +55,7 @@ export class ApiClientError extends Error {
     this.statusCode = payload.statusCode;
     this.code = payload.code;
     this.errors = payload.errors;
+    this.details = payload.details;
   }
 }
 
@@ -74,7 +97,7 @@ async function ensureCsrfToken(): Promise<string> {
 async function apiFetch<T>(
   path: string,
   options: {
-    method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+    method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
     body?: unknown;
   } = {},
 ): Promise<T> {
@@ -114,7 +137,11 @@ async function apiFetch<T>(
     throw new ApiClientError(errorPayload);
   }
 
-  return (await response.json()) as T;
+  const text = await response.text();
+  if (!text) {
+    return null as T;
+  }
+  return JSON.parse(text) as T;
 }
 
 export const api = {
@@ -191,5 +218,183 @@ export const api = {
     return apiFetch<MessageResponseDto>(`/projects/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     });
+  },
+
+  getGitHubStatus(): Promise<GitHubIntegrationStatusDto> {
+    return apiFetch<GitHubIntegrationStatusDto>('/integrations/github/status');
+  },
+
+  authorizeGitHub(projectId: string): Promise<GitHubAuthorizeResponseDto> {
+    return apiFetch<GitHubAuthorizeResponseDto>(
+      `/projects/${encodeURIComponent(projectId)}/github/authorize`,
+      { method: 'POST' },
+    );
+  },
+
+  disconnectGitHubUser(): Promise<MessageResponseDto> {
+    return apiFetch<MessageResponseDto>('/integrations/github/connection', {
+      method: 'DELETE',
+    });
+  },
+
+  listGitHubRepositories(projectId: string): Promise<GitHubRepositoryListResponseDto> {
+    return apiFetch<GitHubRepositoryListResponseDto>(
+      `/projects/${encodeURIComponent(projectId)}/github/repositories`,
+    );
+  },
+
+  getProjectRepository(projectId: string): Promise<ProjectRepositoryDto | null> {
+    return apiFetch<ProjectRepositoryDto | null>(
+      `/projects/${encodeURIComponent(projectId)}/repository`,
+    );
+  },
+
+  selectProjectRepository(
+    projectId: string,
+    input: SelectRepositoryInput,
+  ): Promise<ProjectRepositoryDto> {
+    return apiFetch<ProjectRepositoryDto>(
+      `/projects/${encodeURIComponent(projectId)}/repository`,
+      { method: 'PUT', body: input },
+    );
+  },
+
+  listProjectBranches(projectId: string): Promise<GitHubBranchListResponseDto> {
+    return apiFetch<GitHubBranchListResponseDto>(
+      `/projects/${encodeURIComponent(projectId)}/github/branches`,
+    );
+  },
+
+  updateProjectBranch(
+    projectId: string,
+    input: UpdateBranchInput,
+  ): Promise<ProjectRepositoryDto> {
+    return apiFetch<ProjectRepositoryDto>(
+      `/projects/${encodeURIComponent(projectId)}/repository/branch`,
+      { method: 'PATCH', body: input },
+    );
+  },
+
+  disconnectProjectRepository(projectId: string): Promise<MessageResponseDto> {
+    return apiFetch<MessageResponseDto>(
+      `/projects/${encodeURIComponent(projectId)}/repository`,
+      { method: 'DELETE' },
+    );
+  },
+
+  getProjectConfig(
+    projectId: string,
+    target: DeployTarget,
+  ): Promise<ProjectConfigWorkspaceDto> {
+    return apiFetch<ProjectConfigWorkspaceDto>(
+      `/projects/${encodeURIComponent(projectId)}/config?target=${encodeURIComponent(target)}`,
+    );
+  },
+
+  saveProjectConfig(
+    projectId: string,
+    input: SaveAppConfigInput,
+  ): Promise<ApplicationConfigDto> {
+    return apiFetch<ApplicationConfigDto>(
+      `/projects/${encodeURIComponent(projectId)}/config`,
+      { method: 'PUT', body: input },
+    );
+  },
+
+  upsertProjectVariable(
+    projectId: string,
+    input: UpsertVariableInput,
+  ): Promise<ProjectVariableDto> {
+    return apiFetch<ProjectVariableDto>(
+      `/projects/${encodeURIComponent(projectId)}/variables`,
+      { method: 'PUT', body: input },
+    );
+  },
+
+  deleteProjectVariable(
+    projectId: string,
+    target: DeployTarget,
+    key: string,
+  ): Promise<MessageResponseDto> {
+    return apiFetch<MessageResponseDto>(
+      `/projects/${encodeURIComponent(projectId)}/variables/${encodeURIComponent(key)}?target=${encodeURIComponent(target)}`,
+      { method: 'DELETE' },
+    );
+  },
+
+  prepareDeployment(
+    projectId: string,
+    input: PrepareDeploymentInput,
+  ): Promise<PreparedDeploymentDto> {
+    return apiFetch<PreparedDeploymentDto>(
+      `/projects/${encodeURIComponent(projectId)}/deployments/prepare`,
+      { method: 'POST', body: input },
+    );
+  },
+
+  listPreparedDeployments(
+    projectId: string,
+  ): Promise<PreparedDeploymentListResponseDto> {
+    return apiFetch<PreparedDeploymentListResponseDto>(
+      `/projects/${encodeURIComponent(projectId)}/deployments`,
+    );
+  },
+
+  queueDeployment(
+    projectId: string,
+    input: QueueDeploymentInput,
+  ): Promise<DeploymentRunDto> {
+    return apiFetch<DeploymentRunDto>(
+      `/projects/${encodeURIComponent(projectId)}/deployments/queue`,
+      { method: 'POST', body: input },
+    );
+  },
+
+  listDeploymentRuns(projectId: string): Promise<DeploymentRunListResponseDto> {
+    return apiFetch<DeploymentRunListResponseDto>(
+      `/projects/${encodeURIComponent(projectId)}/runs`,
+    );
+  },
+
+  getDeploymentRun(
+    projectId: string,
+    runId: string,
+  ): Promise<DeploymentRunDetailResponseDto> {
+    return apiFetch<DeploymentRunDetailResponseDto>(
+      `/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}`,
+    );
+  },
+
+  cancelDeploymentRun(
+    projectId: string,
+    runId: string,
+  ): Promise<DeploymentRunDetailResponseDto> {
+    return apiFetch<DeploymentRunDetailResponseDto>(
+      `/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/cancel`,
+      { method: 'POST' },
+    );
+  },
+
+  retryDeploymentRun(
+    projectId: string,
+    runId: string,
+    input: RetryDeploymentRunInput,
+  ): Promise<DeploymentRunDto> {
+    return apiFetch<DeploymentRunDto>(
+      `/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/retry`,
+      { method: 'POST', body: input },
+    );
+  },
+
+  getDeploymentRunStreamUrl(
+    projectId: string,
+    runId: string,
+    afterSeq?: number,
+  ): string {
+    const base = `${API_BASE_URL}/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(runId)}/events/stream`;
+    if (afterSeq && afterSeq > 0) {
+      return `${base}?afterSeq=${encodeURIComponent(String(afterSeq))}`;
+    }
+    return base;
   },
 };

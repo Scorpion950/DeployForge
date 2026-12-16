@@ -4,6 +4,7 @@ import { AppShell } from './components/AppShell';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { AccountPage } from './pages/AccountPage';
 import { CreateProjectPage } from './pages/CreateProjectPage';
+import { DeploymentRunPage } from './pages/DeploymentRunPage';
 import { LandingPage } from './pages/LandingPage';
 import { LoginPage } from './pages/LoginPage';
 import { NotFoundPage } from './pages/NotFoundPage';
@@ -47,6 +48,14 @@ export function AppRoutes() {
           element={
             <ProtectedRoute>
               <ProjectDetailPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/projects/:id/runs/:runId"
+          element={
+            <ProtectedRoute>
+              <DeploymentRunPage />
             </ProtectedRoute>
           }
         />

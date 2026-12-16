@@ -3,10 +3,12 @@ import { describe, expect, it } from 'vitest';
 import {
   CreateProjectSchema,
   normalizeEmail,
+  SaveAppConfigSchema,
   SignupSchema,
   slugifyProjectName,
 } from '@deployforge/contracts';
 import { AuthService } from '../src/auth/auth.service';
+import { CryptoService } from '../src/crypto/crypto.service';
 import { HealthController } from '../src/health/health.controller';
 import type { PrismaService } from '../src/prisma/prisma.service';
 import type { QueueService } from '../src/queue/queue.service';
@@ -30,6 +32,55 @@ describe('DeployForge contracts & core unit checks', () => {
       ownerId: 'some-other-user',
     });
     expect(badProject.success).toBe(false);
+  });
+
+  it('validates framework-specific application configs and blocks path traversal', () => {
+    expect(
+      SaveAppConfigSchema.safeParse({
+        target: 'LOCAL',
+        framework: 'REACT_VITE',
+        repoRoot: '../outside',
+        buildCommand: 'npm run build',
+        outputDirectory: 'dist',
+      }).success,
+    ).toBe(false);
+
+    expect(
+      SaveAppConfigSchema.safeParse({
+        target: 'AWS',
+        framework: 'NODE_SERVICE',
+        repoRoot: 'app',
+        buildCommand: 'npm run build',
+        startCommand: 'npm start',
+        containerPort: 3000,
+        healthCheckPath: '/health',
+      }).success,
+    ).toBe(true);
+
+    expect(
+      SaveAppConfigSchema.safeParse({
+        target: 'LOCAL',
+        framework: 'DOCKERFILE',
+        repoRoot: '.',
+        dockerfilePath: 'app/Dockerfile',
+        containerPort: 8080,
+        healthCheckPath: '/',
+      }).success,
+    ).toBe(true);
+  });
+
+  it('encrypts and authenticates secrets with AES-256-GCM and distinct nonces', () => {
+    process.env.NODE_ENV = 'test';
+    process.env.SESSION_SECRET = 'unit-test-secret';
+    const cryptoService = new CryptoService();
+    const aad = 'var:proj-1:LOCAL:API_SECRET';
+
+    const cipher1 = cryptoService.encrypt('super-secret-value', aad);
+    const cipher2 = cryptoService.encrypt('super-secret-value', aad);
+    expect(cipher1).not.toBe(cipher2);
+    expect(cipher1.startsWith('v1:')).toBe(true);
+    expect(cryptoService.decrypt(cipher1, aad)).toBe('super-secret-value');
+    expect(() => cryptoService.decrypt(cipher1, 'var:proj-2:LOCAL:API_SECRET')).toThrow();
   });
 
   it('hashes and verifies passwords with Argon2id and stores HMAC digest', async () => {

@@ -5,6 +5,9 @@ import { AuthModule } from './auth/auth.module';
 import { AllExceptionsFilter } from './common/http-exception.filter';
 import { SafeLoggerInterceptor } from './common/safe-logger.interceptor';
 import { loadAppConfig } from './config/app-config';
+import { CryptoModule } from './crypto/crypto.module';
+import { DeploymentsModule } from './deployments/deployments.module';
+import { GitHubModule } from './github/github.module';
 import { HealthModule } from './health/health.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { ProjectsModule } from './projects/projects.module';
@@ -24,9 +27,12 @@ import { QueueModule } from './queue/queue.module';
       },
     }),
     PrismaModule,
+    CryptoModule,
     QueueModule,
     AuthModule,
     ProjectsModule,
+    GitHubModule,
+    DeploymentsModule,
     HealthModule,
   ],
   providers: [

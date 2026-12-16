@@ -31,7 +31,16 @@ export class CsrfGuard implements CanActivate {
     const config = loadAppConfig();
     const originHeader = request.headers.origin;
     if (typeof originHeader === 'string' && originHeader.length > 0) {
-      if (!config.appOrigins.includes(originHeader)) {
+      let normalizedOrigin: string;
+      try {
+        normalizedOrigin = new URL(originHeader).origin;
+      } catch {
+        throw new ForbiddenException({
+          code: 'CSRF_ORIGIN_INVALID',
+          message: 'Cross-origin state-changing request rejected.',
+        });
+      }
+      if (!config.appOrigins.includes(normalizedOrigin)) {
         throw new ForbiddenException({
           code: 'CSRF_ORIGIN_INVALID',
           message: 'Cross-origin state-changing request rejected.',

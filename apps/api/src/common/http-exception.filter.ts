@@ -13,6 +13,7 @@ interface ExceptionPayload {
   code?: string;
   message?: string | string[];
   errors?: ApiFieldErrorDto[];
+  details?: Record<string, unknown>;
 }
 
 @Catch()
@@ -28,6 +29,7 @@ export class AllExceptionsFilter implements ExceptionFilter {
     let code = 'INTERNAL_ERROR';
     let message = 'An unexpected error occurred.';
     let errors: ApiFieldErrorDto[] | undefined;
+    let details: Record<string, unknown> | undefined;
 
     if (exception instanceof HttpException) {
       statusCode = exception.getStatus();
@@ -48,19 +50,29 @@ export class AllExceptionsFilter implements ExceptionFilter {
         if (Array.isArray(payload.errors)) {
           errors = payload.errors;
         }
+        if (
+          payload.details &&
+          typeof payload.details === 'object' &&
+          !Array.isArray(payload.details)
+        ) {
+          details = payload.details;
+        }
       }
     } else {
       const errorName = exception instanceof Error ? exception.name : 'UnknownError';
-      this.logger.error(`Unhandled exception (${errorName}) on ${request.method} ${request.originalUrl}`);
+      const safePath = (request.originalUrl || request.url).split('?')[0];
+      this.logger.error(`Unhandled exception (${errorName}) on ${request.method} ${safePath}`);
     }
 
+    const safePath = (request.originalUrl || request.url).split('?')[0];
     const body: ApiErrorResponseDto = {
       statusCode,
       code,
       message,
       ...(errors ? { errors } : {}),
+      ...(details ? { details } : {}),
       timestamp: new Date().toISOString(),
-      path: request.originalUrl || request.url,
+      path: safePath,
     };
 
     response.status(statusCode).json(body);

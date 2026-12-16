@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { SignupSchema } from '@deployforge/contracts';
-import { Alert, Button, Card, InputField } from '../components/ui/Primitives';
+import { Alert, Button, Card, InputField, PasswordField } from '../components/ui/Primitives';
 import { ApiClientError } from '../lib/api';
 import { useSessionQuery, useSignupMutation } from '../lib/queries';
 
@@ -96,10 +96,9 @@ export function SignupPage() {
             error={fieldErrors.email}
           />
 
-          <InputField
+          <PasswordField
             name="password"
             label="Password"
-            type="password"
             autoComplete="new-password"
             required
             hint="Use at least 8 characters."

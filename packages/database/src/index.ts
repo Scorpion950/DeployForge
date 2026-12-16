@@ -1,2 +1,26 @@
-export { PrismaClient, Prisma, Role } from '@prisma/client';
-export type { User, Session, Project } from '@prisma/client';
+export {
+  AppFramework,
+  DeploymentEventLevel,
+  DeploymentOutboxStatus,
+  DeploymentRunStatus,
+  DeployTarget,
+  PreparedDeploymentStatus,
+  Prisma,
+  PrismaClient,
+  Role,
+} from '@prisma/client';
+export type {
+  ApplicationConfig,
+  DeploymentEvent,
+  DeploymentOutbox,
+  DeploymentRun,
+  GitHubConnection,
+  GitHubOAuthState,
+  PreparedDeployment,
+  Project,
+  ProjectRepository,
+  ProjectVariable,
+  ProjectVariableRevision,
+  Session,
+  User,
+} from '@prisma/client';

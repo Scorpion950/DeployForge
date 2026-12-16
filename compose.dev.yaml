@@ -54,6 +54,8 @@ services:
     restart: unless-stopped
     env_file:
       - .env.dev
+    volumes:
+      - ./.local-secrets/github-app.pem:/run/secrets/deployforge-github-app.pem:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -75,6 +77,24 @@ services:
       timeout: 5s
       retries: 12
       start_period: 15s
+
+  worker:
+    build:
+      context: .
+      dockerfile: apps/worker/Dockerfile
+      target: runtime
+    restart: unless-stopped
+    env_file:
+      - .env.dev
+    volumes:
+      - ./.local-secrets/github-app.pem:/run/secrets/deployforge-github-app.pem:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   web:
     build:

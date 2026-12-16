@@ -1,9 +1,14 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
-import { UpdateProjectSchema } from '@deployforge/contracts';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { type DeployTarget, UpdateProjectSchema } from '@deployforge/contracts';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { AppConfigPanel } from '../components/project/AppConfigPanel';
+import { DeploymentRunsPanel } from '../components/project/DeploymentRunsPanel';
+import { GitHubConnectionPanel } from '../components/project/GitHubConnectionPanel';
+import { PrepareDeploymentPanel } from '../components/project/PrepareDeploymentPanel';
 import {
   Alert,
+  Badge,
   Button,
   Card,
   InputField,
@@ -13,16 +18,32 @@ import { ApiClientError } from '../lib/api';
 import { formatDateTime } from '../lib/format';
 import {
   useDeleteProjectMutation,
+  useGitHubStatusQuery,
+  useProjectConfigQuery,
   useProjectQuery,
+  useProjectRepositoryQuery,
   useSessionQuery,
   useUpdateProjectMutation,
 } from '../lib/queries';
 
 export function ProjectDetailPage() {
   const { id } = useParams<{ id: string }>();
+  const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
+
   const sessionQuery = useSessionQuery();
-  const projectQuery = useProjectQuery(id, Boolean(sessionQuery.data));
+  const isAuthenticated = Boolean(sessionQuery.data);
+  const projectQuery = useProjectQuery(id, isAuthenticated);
+  const githubStatusQuery = useGitHubStatusQuery(isAuthenticated);
+  const repoQuery = useProjectRepositoryQuery(id || '', isAuthenticated && Boolean(projectQuery.data));
+
+  const [target, setTarget] = useState<DeployTarget>('LOCAL');
+  const configQuery = useProjectConfigQuery(
+    id || '',
+    target,
+    isAuthenticated && Boolean(projectQuery.data),
+  );
+
   const updateMutation = useUpdateProjectMutation(id || '');
   const deleteMutation = useDeleteProjectMutation(id || '');
 
@@ -34,6 +55,20 @@ export function ProjectDetailPage() {
   const [saveSuccess, setSaveSuccess] = useState<string | null>(null);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [callbackBanner, setCallbackBanner] = useState<string | null>(null);
+
+  useEffect(() => {
+    const githubParam = searchParams.get('github');
+    if (githubParam === 'connected') {
+      setCallbackBanner('GitHub account connected. Select a repository and branch below.');
+      searchParams.delete('github');
+      setSearchParams(searchParams, { replace: true });
+    } else if (githubParam === 'denied') {
+      setCallbackBanner('GitHub authorization was canceled before completion.');
+      searchParams.delete('github');
+      setSearchParams(searchParams, { replace: true });
+    }
+  }, [searchParams, setSearchParams]);
 
   useEffect(() => {
     if (projectQuery.data) {
@@ -98,7 +133,7 @@ export function ProjectDetailPage() {
 
   if (projectQuery.isLoading) {
     return (
-      <div className="mx-auto max-w-3xl px-4 py-8 sm:px-6">
+      <div className="mx-auto max-w-4xl px-4 py-8 sm:px-6">
         <Card className="p-6">
           <p className="text-sm text-ink-muted">Loading project details...</p>
         </Card>
@@ -112,7 +147,7 @@ export function ProjectDetailPage() {
       projectQuery.error.statusCode === 404;
 
     return (
-      <div className="mx-auto max-w-3xl px-4 py-8 sm:px-6 space-y-4">
+      <div className="mx-auto max-w-4xl px-4 py-8 sm:px-6 space-y-4">
         <Link to="/workspace" className="text-sm font-medium text-accent hover:underline">
           ← Back to workspace
         </Link>
@@ -142,12 +177,27 @@ export function ProjectDetailPage() {
     return null;
   }
 
+  const hasRepo = Boolean(repoQuery.data);
+  const hasConfig = Boolean(configQuery.data?.config);
+  const nextStepLabel = !githubStatusQuery.data?.configured
+    ? 'Configure GitHub App on server or edit project settings'
+    : !githubStatusQuery.data.userConnected
+      ? 'Next: Connect GitHub'
+      : !hasRepo
+        ? 'Next: Select repository and branch'
+        : !hasConfig
+          ? `Next: Save ${target} application configuration`
+          : 'Ready: Review and prepare deployment request';
+
   return (
-    <div className="mx-auto max-w-3xl px-4 py-8 sm:px-6 sm:py-10 space-y-6">
-      <div>
+    <div className="mx-auto max-w-4xl px-4 py-8 sm:px-6 sm:py-10 space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <Link to="/workspace" className="text-sm font-medium text-accent hover:underline">
           ← Back to workspace
         </Link>
+        <Badge tone={hasRepo && hasConfig ? 'success' : 'accent'}>
+          {nextStepLabel}
+        </Badge>
       </div>
 
       {saveSuccess ? <Alert tone="success" message={saveSuccess} /> : null}
@@ -196,7 +246,7 @@ export function ProjectDetailPage() {
             </div>
           </form>
         ) : (
-          <div className="space-y-6">
+          <div className="space-y-5">
             <div className="flex flex-col gap-4 border-b border-border pb-5 sm:flex-row sm:items-start sm:justify-between">
               <div className="min-w-0 space-y-1">
                 <h1 className="text-2xl font-bold text-ink">{project.name}</h1>
@@ -232,18 +282,20 @@ export function ProjectDetailPage() {
               </p>
             </div>
 
-            <dl className="grid gap-4 border-t border-border pt-5 text-sm sm:grid-cols-2">
+            <dl className="grid gap-4 border-t border-border pt-4 text-sm sm:grid-cols-3">
               <div>
                 <dt className="text-xs font-medium uppercase tracking-wide text-ink-muted">
                   Project ID
                 </dt>
-                <dd className="mt-1 font-mono text-xs text-ink-secondary">{project.id}</dd>
+                <dd className="mt-1 truncate font-mono text-xs text-ink-secondary">
+                  {project.id}
+                </dd>
               </div>
               <div>
                 <dt className="text-xs font-medium uppercase tracking-wide text-ink-muted">
                   Last updated
                 </dt>
-                <dd className="mt-1 text-ink-secondary">
+                <dd className="mt-1 tabular-nums text-ink-secondary">
                   {formatDateTime(project.updatedAt)}
                 </dd>
               </div>
@@ -251,7 +303,7 @@ export function ProjectDetailPage() {
                 <dt className="text-xs font-medium uppercase tracking-wide text-ink-muted">
                   Created
                 </dt>
-                <dd className="mt-1 text-ink-secondary">
+                <dd className="mt-1 tabular-nums text-ink-secondary">
                   {formatDateTime(project.createdAt)}
                 </dd>
               </div>
@@ -259,6 +311,33 @@ export function ProjectDetailPage() {
           </div>
         )}
       </Card>
+
+      <GitHubConnectionPanel
+        projectId={project.id}
+        githubStatus={githubStatusQuery.data}
+        statusLoading={githubStatusQuery.isLoading}
+        statusError={githubStatusQuery.isError ? githubStatusQuery.error : null}
+        onRetryStatus={() => void githubStatusQuery.refetch()}
+        repository={repoQuery.data}
+        repoLoading={repoQuery.isLoading}
+        callbackBanner={callbackBanner}
+      />
+
+      <AppConfigPanel
+        projectId={project.id}
+        target={target}
+        onTargetChange={setTarget}
+      />
+
+      <PrepareDeploymentPanel
+        projectId={project.id}
+        target={target}
+        repository={repoQuery.data}
+        config={configQuery.data?.config}
+        variables={configQuery.data?.variables ?? []}
+      />
+
+      <DeploymentRunsPanel projectId={project.id} />
 
       <ConfirmDialog
         open={confirmDeleteOpen}

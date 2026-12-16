@@ -1,3 +1,11 @@
+export interface GitHubAppConfig {
+  appId: string;
+  clientId: string;
+  clientSecret: string;
+  callbackUrl: string;
+  privateKeyPath: string;
+}
+
 export interface AppConfig {
   port: number;
   nodeEnv: string;
@@ -10,24 +18,77 @@ export interface AppConfig {
   redisUrl: string;
   authRateLimitTtlMs: number;
   authRateLimitMax: number;
+  encryptionKey: Buffer | null;
+  github: GitHubAppConfig;
 }
 
-export function loadAppConfig(): AppConfig {
-  const rawOrigins = process.env.APP_ORIGIN || 'http://127.0.0.1:8081';
-  const appOrigins = rawOrigins
+function parseAllowedOrigins(raw: string): string[] {
+  const entries = raw
     .split(',')
     .map((value) => value.trim())
     .filter(Boolean);
+
+  if (entries.length === 0) {
+    throw new Error('APP_ORIGIN must contain at least one explicit origin.');
+  }
+
+  return entries.map((entry) => {
+    if (entry === '*' || entry.includes('*')) {
+      throw new Error('Wildcard values are not permitted in APP_ORIGIN.');
+    }
+    const parsed = new URL(entry);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error(`Unsupported origin protocol in APP_ORIGIN: ${parsed.protocol}`);
+    }
+    return parsed.origin;
+  });
+}
+
+export function parseEncryptionKey(raw: string | undefined, nodeEnv: string): Buffer | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) {
+    if (nodeEnv === 'test') {
+      return Buffer.from('0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', 'hex');
+    }
+    return null;
+  }
+
+  if (/^[0-9a-fA-F]{64}$/.test(trimmed)) {
+    return Buffer.from(trimmed, 'hex');
+  }
+
+  const base64Buf = Buffer.from(trimmed, 'base64');
+  if (base64Buf.length === 32) {
+    return base64Buf;
+  }
+
+  throw new Error(
+    'APP_ENCRYPTION_KEY must be a 64-character hex string or base64-encoded 32-byte key.',
+  );
+}
+
+export function loadAppConfig(): AppConfig {
+  const nodeEnv = process.env.NODE_ENV || 'development';
+  const defaultLocalOrigins = 'http://localhost:8081,http://127.0.0.1:8081';
+  const rawOrigins =
+    process.env.APP_ORIGIN ||
+    (nodeEnv === 'production' ? '' : defaultLocalOrigins);
+
+  if (!rawOrigins) {
+    throw new Error('APP_ORIGIN environment variable is required in production.');
+  }
+
+  const appOrigins = parseAllowedOrigins(rawOrigins);
 
   const cookieSecureEnv = process.env.COOKIE_SECURE;
   const cookieSecure =
     cookieSecureEnv !== undefined
       ? cookieSecureEnv.toLowerCase() === 'true'
-      : process.env.NODE_ENV === 'production';
+      : nodeEnv === 'production';
 
   const sessionSecret =
     process.env.SESSION_SECRET ||
-    (process.env.NODE_ENV === 'test'
+    (nodeEnv === 'test'
       ? 'deployforge-test-session-secret-do-not-use-in-production'
       : '');
 
@@ -37,7 +98,7 @@ export function loadAppConfig(): AppConfig {
 
   return {
     port: Number(process.env.PORT || 3001),
-    nodeEnv: process.env.NODE_ENV || 'development',
+    nodeEnv,
     appOrigins,
     sessionSecret,
     sessionCookieName: process.env.SESSION_COOKIE_NAME || 'df_session',
@@ -47,5 +108,18 @@ export function loadAppConfig(): AppConfig {
     redisUrl: process.env.REDIS_URL || 'redis://127.0.0.1:6379',
     authRateLimitTtlMs: Number(process.env.AUTH_RATE_LIMIT_TTL_MS || 60_000),
     authRateLimitMax: Number(process.env.AUTH_RATE_LIMIT_MAX || 20),
+    encryptionKey: parseEncryptionKey(process.env.APP_ENCRYPTION_KEY, nodeEnv),
+    github: {
+      appId: (process.env.GITHUB_APP_ID || '').trim(),
+      clientId: (process.env.GITHUB_CLIENT_ID || '').trim(),
+      clientSecret: (process.env.GITHUB_CLIENT_SECRET || '').trim(),
+      callbackUrl: (
+        process.env.GITHUB_CALLBACK_URL ||
+        'http://localhost:8081/api/v1/integrations/github/callback'
+      ).trim(),
+      privateKeyPath: (
+        process.env.GITHUB_PRIVATE_KEY_PATH || '/run/secrets/deployforge-github-app.pem'
+      ).trim(),
+    },
   };
 }
