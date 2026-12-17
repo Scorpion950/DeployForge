@@ -117,6 +117,7 @@ if (-not (Test-Path $envDevPath)) {
   $pgPassword = New-RandomHex -ByteLength 20
   $sessionSecret = New-RandomHex -ByteLength 32
   $encryptionKey = New-RandomHex -ByteLength 32
+  $webhookSecret = New-RandomHex -ByteLength 32
 
   $lines = [System.IO.File]::ReadAllLines($envExamplePath, $utf8NoBom)
   $updatedLines = foreach ($line in $lines) {
@@ -131,6 +132,9 @@ if (-not (Test-Path $envDevPath)) {
     }
     elseif ($line -match '^APP_ENCRYPTION_KEY=') {
       "APP_ENCRYPTION_KEY=$encryptionKey"
+    }
+    elseif ($line -match '^GITHUB_WEBHOOK_SECRET=') {
+      "GITHUB_WEBHOOK_SECRET=$webhookSecret"
     }
     else {
       $line
@@ -174,6 +178,9 @@ else {
       elseif ($key -eq 'APP_ENCRYPTION_KEY') {
         $appended += "APP_ENCRYPTION_KEY=$(New-RandomHex -ByteLength 32)"
       }
+      elseif ($key -eq 'GITHUB_WEBHOOK_SECRET') {
+        $appended += "GITHUB_WEBHOOK_SECRET=$(New-RandomHex -ByteLength 32)"
+      }
       elseif ($key -eq 'POSTGRES_PASSWORD') {
         $appended += "POSTGRES_PASSWORD=$(New-RandomHex -ByteLength 20)"
       }
@@ -189,6 +196,19 @@ else {
       if ($line -match '^APP_ENCRYPTION_KEY=\s*$') {
         $changed = $true
         "APP_ENCRYPTION_KEY=$newEnc"
+      }
+      else {
+        $line
+      }
+    }
+  }
+
+  if ($existingKeys.ContainsKey('GITHUB_WEBHOOK_SECRET') -and [string]::IsNullOrWhiteSpace($existingKeys['GITHUB_WEBHOOK_SECRET'])) {
+    $newWebhookSecret = New-RandomHex -ByteLength 32
+    $normalizedLines = foreach ($line in $normalizedLines) {
+      if ($line -match '^GITHUB_WEBHOOK_SECRET=\s*$') {
+        $changed = $true
+        "GITHUB_WEBHOOK_SECRET=$newWebhookSecret"
       }
       else {
         $line
