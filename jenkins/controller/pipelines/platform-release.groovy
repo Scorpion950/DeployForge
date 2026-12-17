@@ -345,6 +345,7 @@ pipeline {
                         ok: 'Promote to Staging'
                     )
                     sh '''
+                        { set +x; } 2>/dev/null
                         set -eu
                         if [ ! -r "${STAGING_DEPLOYER_TOKEN_FILE}" ]; then
                             echo "Staging deployer token missing at ${STAGING_DEPLOYER_TOKEN_FILE}." >&2
@@ -356,6 +357,7 @@ pipeline {
                             -H "Content-Type: application/json" \
                             -H "Authorization: Bearer ${TOKEN}" \
                             --data-binary @"${WORKSPACE}/release-manifest.json")
+                        unset TOKEN
                         cat "${WORKSPACE}/release-reports/staging-promote-response.json"
                         if [ "${STATUS_CODE}" -lt 200 ] || [ "${STATUS_CODE}" -ge 300 ]; then
                             echo "Staging promotion failed with HTTP ${STATUS_CODE}" >&2

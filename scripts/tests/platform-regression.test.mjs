@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { isAllowedDeployerRemoteAddress } from '../../staging-deployer/server.mjs';
 import {
+  CONFIG_BUNDLE_FILES,
   REQUIRED_RELEASE_COMPONENTS,
+  computeConfigBundleInfo,
   evaluateTrivyGateReports,
   verifyRawManifestDigest,
 } from '../release/release-manifest.mjs';
@@ -308,6 +311,31 @@ function testStagingIsolationAndDeployerGuards() {
   const stgGatewayConf = readText('nginx/staging-app-gateway.conf');
   for (const name of ['df_session', 'df_csrf', 'df_staging_session', 'df_staging_csrf']) {
     assert.ok(stgGatewayConf.includes(name), `nginx/staging-app-gateway.conf must strip ${name}`);
+  }
+
+  // Verify configBundleSha256 is invariant across LF and CRLF checkouts
+  const tmpCfgRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'df-cfg-eol-'));
+  try {
+    for (const rel of CONFIG_BUNDLE_FILES) {
+      const srcContent = readText(rel);
+      const dst = path.join(tmpCfgRoot, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.writeFileSync(dst, srcContent.replace(/\r?\n/g, '\n'), 'utf8');
+    }
+    const lfInfo = computeConfigBundleInfo(tmpCfgRoot);
+    for (const rel of CONFIG_BUNDLE_FILES) {
+      const dst = path.join(tmpCfgRoot, rel);
+      const lfContent = fs.readFileSync(dst, 'utf8');
+      fs.writeFileSync(dst, lfContent.replace(/\n/g, '\r\n'), 'utf8');
+    }
+    const crlfInfo = computeConfigBundleInfo(tmpCfgRoot);
+    assert.equal(
+      crlfInfo.configBundleSha256,
+      lfInfo.configBundleSha256,
+      'configBundleSha256 must match across LF (Linux agent) and CRLF (Windows host)',
+    );
+  } finally {
+    fs.rmSync(tmpCfgRoot, { recursive: true, force: true });
   }
 }
 

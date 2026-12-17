@@ -33,7 +33,8 @@ export function computeConfigBundleInfo(repoRoot) {
     if (!fs.existsSync(abs)) {
       throw new Error(`Missing required config bundle file: ${rel}`);
     }
-    const buf = fs.readFileSync(abs);
+    const raw = fs.readFileSync(abs);
+    const buf = Buffer.from(raw.toString('utf8').replace(/\r\n/g, '\n'), 'utf8');
     const fileSha = crypto.createHash('sha256').update(buf).digest('hex');
     hash.update(`${rel}:${fileSha}\n`);
     files.push({ path: rel, sha256: `sha256:${fileSha}` });
@@ -62,7 +63,8 @@ export function computeMigrationRange(repoRoot) {
 
   const hash = crypto.createHash('sha256');
   for (const dirName of dirs) {
-    const sqlBuf = fs.readFileSync(path.join(migrationsDir, dirName, 'migration.sql'));
+    const rawSql = fs.readFileSync(path.join(migrationsDir, dirName, 'migration.sql'));
+    const sqlBuf = Buffer.from(rawSql.toString('utf8').replace(/\r\n/g, '\n'), 'utf8');
     const sqlSha = crypto.createHash('sha256').update(sqlBuf).digest('hex');
     hash.update(`${dirName}:${sqlSha}\n`);
   }
