@@ -17,6 +17,13 @@ function assert(cond, msg) {
   }
 }
 
+function normalizeOutput(text) {
+  return String(text || '')
+    .replace(/\r\n?/g, '\n')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 async function run() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-upg test space-'));
   const backupRoot = path.join(tmpDir, 'backup dir with spaces');
@@ -160,7 +167,9 @@ process.exit(0);
       { cwd: repoRoot },
     );
     assert(
-      res1.stdout.includes('pendingMigrations=[0013_blue_green_rollback_webhooks, 0014_security_audit_monitoring_cloudwatch]'),
+      normalizeOutput(res1.stdout).includes(
+        'pendingMigrations=[0013_blue_green_rollback_webhooks, 0014_security_audit_monitoring_cloudwatch]',
+      ),
       `Preflight should report pending 0013 & 0014, got: ${res1.stdout}`,
     );
 
@@ -184,11 +193,16 @@ process.exit(0);
       ],
       { cwd: repoRoot },
     );
-    assert(dryApply.stdout.includes('Local upgrade completed cleanly.'), `DryRun Apply should succeed cleanly, got: ${dryApply.stdout}`);
+    assert(
+      normalizeOutput(dryApply.stdout).includes('Local upgrade completed cleanly.'),
+      `DryRun Apply should succeed cleanly, got: ${dryApply.stdout}`,
+    );
 
-    // 2. Failed migration entry aborts Preflight (non-zero with explicit failed entry reason)
+    // 2. Failed migration entry aborts Preflight (non-zero, explicit error ID/reason, no migration execution)
     let failedAborted = false;
+    let failedExitCode = 0;
     let failedMsg = '';
+    fs.writeFileSync(logFile, '');
     try {
       await execFileAsync(
         'powershell.exe',
@@ -209,15 +223,64 @@ process.exit(0);
       );
     } catch (err) {
       failedAborted = true;
-      failedMsg = `${err?.stderr || ''}${err?.stdout || ''}`;
+      failedExitCode = typeof err?.code === 'number' ? err.code : 1;
+      failedMsg = `${err?.stderr || ''}\n${err?.stdout || ''}`;
     }
+    const normalizedFailedMsg = normalizeOutput(failedMsg);
     assert(
-      failedAborted && failedMsg.includes('failed or rolled-back entry'),
+      failedAborted && failedExitCode !== 0,
+      `Failed entry in _prisma_migrations must exit non-zero, got code=${failedExitCode} output=${failedMsg}`,
+    );
+    assert(
+      normalizedFailedMsg.includes('DF_UPG_FAILED_MIGRATIONS') &&
+        /failed or rolled-back entry\(ies\) in _prisma_migrations/i.test(normalizedFailedMsg),
       `Failed entry in _prisma_migrations must abort upgrade explicitly, got: ${failedMsg}`,
+    );
+    const failedPreflightCalls = fs
+      .readFileSync(logFile, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line).args.join(' '));
+    assert(
+      !failedPreflightCalls.some((c) => c.includes('migrate') || c.includes('stop ') || c.includes('build ')),
+      `Failed preflight must not trigger build, writer stop, or migrate deploy. log=${failedPreflightCalls.join(' | ')}`,
+    );
+
+    // 2b. Focused regression coverage for narrow terminal PowerShell 5.1 line-wrapping & CRLF formatting
+    const wrappedPs5Error = [
+      'Fail-Upgrade : [DF_UPG_FAILED_MIGRATIONS] Detected 1 failed or',
+      'rolled-back entry(ies) in',
+      '_prisma_migrations. Resolve manually',
+      'before upgrading.',
+      'At E:\\My Projects\\DeployForge\\scripts\\setup\\upgrade-local.ps1:310 char:5',
+      '+     Fail-Upgrade "[DF_UPG_FAILED_MIGRATIONS] Detected $failedCount fa ...',
+    ].join('\r\n');
+    const normalizedWrapped = normalizeOutput(wrappedPs5Error);
+    assert(
+      normalizedWrapped.includes('DF_UPG_FAILED_MIGRATIONS') &&
+        /failed or rolled-back entry\(ies\) in _prisma_migrations/i.test(normalizedWrapped),
+      `Wrapped PowerShell 5.1 error output must normalize across CRLF line breaks, got: ${normalizedWrapped}`,
+    );
+    const realWrapped = await execFileAsync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-Command',
+        "function Fail-Upgrade { param([string]$m) Write-Error $m }; (Fail-Upgrade '[DF_UPG_FAILED_MIGRATIONS] Detected 1 failed or rolled-back entry(ies) in _prisma_migrations. Resolve manually before upgrading.' 2>&1 | Out-String -Width 50); exit 0",
+      ],
+      { cwd: repoRoot },
+    );
+    const normalizedRealWrapped = normalizeOutput(realWrapped.stdout);
+    assert(
+      normalizedRealWrapped.includes('DF_UPG_FAILED_MIGRATIONS') &&
+        /failed or rolled-back entry\(ies\) in _prisma_migrations/i.test(normalizedRealWrapped),
+      `Real 50-column Out-String wrapped PowerShell error must match cleanly, got: ${realWrapped.stdout}`,
     );
 
     // 3. Backup SHA mismatch aborts Apply BEFORE migrate deploy, restores quiesced api & worker, and deletes upgrade.lock
     let backupMismatchAborted = false;
+    let backupMismatchExitCode = 0;
     let applyErrOutput = '';
     try {
       fs.writeFileSync(logFile, '');
@@ -242,9 +305,19 @@ process.exit(0);
       );
     } catch (err) {
       backupMismatchAborted = true;
+      backupMismatchExitCode = typeof err?.code === 'number' ? err.code : 1;
       applyErrOutput = `${err?.stderr || ''}\n${err?.stdout || ''}`;
     }
-    assert(backupMismatchAborted, 'SHA-256 mismatch between container and host must abort Apply');
+    const normalizedApplyErr = normalizeOutput(applyErrOutput);
+    assert(
+      backupMismatchAborted && backupMismatchExitCode !== 0,
+      'SHA-256 mismatch between container and host must abort Apply with non-zero exit',
+    );
+    assert(
+      normalizedApplyErr.includes('DF_UPG_BACKUP_SHA_MISMATCH') &&
+        /Backup SHA-256 verification failed/i.test(normalizedApplyErr),
+      `Expected explicit backup SHA-256 mismatch reason, got: ${applyErrOutput}`,
+    );
     assert(!applyErrOutput.includes('TEST_ERROR: CR'), `No CRLF byte may reach Linux stdin: ${applyErrOutput}`);
     assert(!fs.existsSync(path.join(backupRoot, 'upgrade.lock')), 'upgrade.lock must be cleaned up on failure');
 
@@ -292,8 +365,9 @@ process.exit(0);
       ],
       { cwd: repoRoot },
     );
-    assert(applyOk.stdout.includes('Verified 14 migration(s) in built migrate image'), `Expected 14 migrations verified: ${applyOk.stdout}`);
-    assert(applyOk.stdout.includes('Local upgrade completed cleanly.'), `Expected clean completion: ${applyOk.stdout}`);
+    const normalizedApplyOk = normalizeOutput(applyOk.stdout);
+    assert(normalizedApplyOk.includes('Verified 14 migration(s) in built migrate image'), `Expected 14 migrations verified: ${applyOk.stdout}`);
+    assert(normalizedApplyOk.includes('Local upgrade completed cleanly.'), `Expected clean completion: ${applyOk.stdout}`);
     assert(!fs.existsSync(path.join(backupRoot, 'upgrade.lock')), 'upgrade.lock must be cleaned up on success');
 
     const okRecords = fs

@@ -20,6 +20,10 @@ $ErrorActionPreference = 'Stop'
 
 function Fail-Upgrade {
   param([string]$Message, [int]$ExitCode = 1)
+  if ($script:InsideApplyTransaction) {
+    $script:LastNativeExitCode = $ExitCode
+    throw $Message
+  }
   Write-Error $Message
   exit $ExitCode
 }
@@ -307,7 +311,7 @@ function Get-PreflightSnapshot {
     }
   }
   if ($failedCount -gt 0) {
-    Fail-Upgrade "Detected $failedCount failed or rolled-back entry(ies) in _prisma_migrations. Resolve manually before upgrading."
+    Fail-Upgrade "[DF_UPG_FAILED_MIGRATIONS] Detected $failedCount failed or rolled-back entry(ies) in _prisma_migrations. Resolve manually before upgrading."
   }
 
   $pending = @($localMigrations | Where-Object { -not $applied.Contains($_) })
@@ -345,7 +349,7 @@ Write-Host ("Preflight: project=deployforge-platform-dev db={0} appliedMigration
   $expectedDb, $preflight.Applied.Count, ($preflight.Pending -join ', '), $preflight.ActiveWorkCount, ($preflight.RunningLocalHostnames -join ', '))
 
 if ($preflight.ActiveWorkCount -gt 0) {
-  Fail-Upgrade "Aborting: $($preflight.ActiveWorkCount) deployment/runtime/infra operation(s) currently active or queued."
+  Fail-Upgrade "[DF_UPG_ACTIVE_WORK] Aborting: $($preflight.ActiveWorkCount) deployment/runtime/infra operation(s) currently active or queued."
 }
 
 if ($Mode -eq 'Preflight') {
@@ -404,7 +408,7 @@ try {
     }
     foreach ($expectedMig in $localMigrations) {
       if (-not $imgMigs.Contains($expectedMig)) {
-        throw "Built migrate image is missing expected migration file '/repo/packages/database/prisma/migrations/$expectedMig/migration.sql'."
+        throw "[DF_UPG_MIGRATE_IMAGE_MISSING] Built migrate image is missing expected migration file '/repo/packages/database/prisma/migrations/$expectedMig/migration.sql'."
       }
     }
     Write-Host ("Verified {0} migration(s) in built migrate image (/repo/packages/database/prisma/migrations)." -f $imgMigs.Count)
@@ -417,7 +421,7 @@ try {
 
   $recheck = Get-PreflightSnapshot
   if ($recheck.ActiveWorkCount -gt 0) {
-    throw "Aborting before schema change: new active work appeared while quiescing."
+    throw "[DF_UPG_ACTIVE_WORK] Aborting before schema change: new active work appeared while quiescing."
   }
 
   # 4. Binary pg_dump inside container + pg_restore --list + SHA-256 verification before schema changes
@@ -427,8 +431,7 @@ try {
   $containerTmpDump = "/tmp/df-upg-$ts.dump"
   if (-not $DryRun) {
     New-Item -ItemType Directory -Force -Path $runBackupDir | Out-Null
-    $script:InsideApplyTransaction = $true
-try { $null = & icacls $runBackupDir /inheritance:r /grant:r "${env:USERNAME}:(OI)(CI)F" 2>&1 } catch {}
+    try { $null = & icacls $runBackupDir /inheritance:r /grant:r "${env:USERNAME}:(OI)(CI)F" 2>&1 } catch {}
   }
 
   Write-Host "Creating verified binary backup at $hostArchive (preserve APP_ENCRYPTION_KEY in .env.dev separately)..."
@@ -444,8 +447,7 @@ sha256sum "$3" | awk '{print $1}'
     'exec', '-T', 'postgres', 'sh', '-s', '--', $expectedUser, $expectedDb, $containerTmpDump
   ) -StdinScript $dumpScript -CaptureOutput
 
-  $script:InsideApplyTransaction = $true
-try {
+  try {
     Invoke-NativeChecked -Bin $DockerBin -Arguments @(
       'compose', '--env-file', $envDevFile, '-f', $composeFile,
       'cp', "postgres:$containerTmpDump", $hostArchive
@@ -473,7 +475,7 @@ try {
     $containerSha = $shaMatch.Groups[1].Value.ToLowerInvariant()
     $hostSha = (Get-FileHash -LiteralPath $hostArchive -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($containerSha -ne $hostSha) {
-      throw "Backup SHA-256 verification failed (container=$containerSha, host=$hostSha)."
+      throw "[DF_UPG_BACKUP_SHA_MISMATCH] Backup SHA-256 verification failed (container=$containerSha, host=$hostSha)."
     }
     Write-Host ("Backup verified: {0} bytes, sha256={1}" -f $fi.Length, $hostSha)
   }
