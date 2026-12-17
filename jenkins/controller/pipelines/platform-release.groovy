@@ -28,16 +28,12 @@ pipeline {
         STAGING_DEPLOYER_TOKEN_FILE = '/run/secrets/jenkins/staging_deployer_token'
         DF_TRIVY_FAIL_ON_CRITICAL = 'true'
         DF_TRIVY_MAX_HIGH = '-1'
-        DF_IMAGES_PUBLISHED = 'false'
-        DF_STAGING_DEPLOYED = 'false'
     }
 
     stages {
         stage('Checkout & Verify Protected Revision') {
             steps {
                 script {
-                    env.DF_IMAGES_PUBLISHED = 'false'
-                    env.DF_STAGING_DEPLOYED = 'false'
                     def branch = params.DF_RELEASE_BRANCH.trim()
                     if (branch != 'main') {
                         error("Blocked: DF_RELEASE_BRANCH '${branch}' is outside the protected platform allowlist ('main').")
@@ -320,8 +316,8 @@ pipeline {
                                 exit 1
                             fi
                         done
+                        printf '%s\n' "${REL_TAG}" > "${WORKSPACE}/release-reports/published-images.marker"
                     '''
-                    env.DF_IMAGES_PUBLISHED = 'true'
                 }
             }
         }
@@ -335,7 +331,7 @@ pipeline {
             }
             steps {
                 script {
-                    if (env.DF_IMAGES_PUBLISHED != 'true') {
+                    if (!fileExists("${WORKSPACE}/release-reports/published-images.marker")) {
                         error('Blocked: staging promotion requires completed release image publication.')
                     }
                     if (!fileExists("${WORKSPACE}/release-manifest.json") || !fileExists("${WORKSPACE}/release-manifest.sha256")) {
@@ -369,7 +365,6 @@ pipeline {
                         echo ""
                         echo "[DF_PLATFORM] Staging promoter verified deployed digests and authenticated smoke flow."
                     '''
-                    env.DF_STAGING_DEPLOYED = 'true'
                 }
             }
         }
@@ -377,16 +372,18 @@ pipeline {
         stage('Release Outcome & Verification Gate') {
             steps {
                 script {
-                    if (params.DF_PUBLISH_IMAGES == true && env.DF_IMAGES_PUBLISHED != 'true') {
+                    def imagesPublished = fileExists("${WORKSPACE}/release-reports/published-images.marker")
+                    def stagingDeployed = fileExists("${WORKSPACE}/release-reports/staging-promote-response.json")
+                    if (params.DF_PUBLISH_IMAGES == true && !imagesPublished) {
                         error('Release failed closed: DF_PUBLISH_IMAGES=true was requested, but image publication did not complete.')
                     }
-                    if (params.DF_DEPLOY_STAGING == true && env.DF_STAGING_DEPLOYED != 'true') {
+                    if (params.DF_DEPLOY_STAGING == true && !stagingDeployed) {
                         error('Release failed closed: DF_DEPLOY_STAGING=true was requested, but staging deployment did not complete.')
                     }
                     def releaseMode = 'VERIFICATION_ONLY'
-                    if (env.DF_STAGING_DEPLOYED == 'true') {
+                    if (stagingDeployed) {
                         releaseMode = 'PUBLISHED_AND_DEPLOYED_STAGING'
-                    } else if (env.DF_IMAGES_PUBLISHED == 'true') {
+                    } else if (imagesPublished) {
                         releaseMode = 'PUBLISHED_ONLY'
                     }
                     sh """
@@ -397,11 +394,11 @@ pipeline {
                             --arg commitSha "${env.RESOLVED_COMMIT_SHA}" \
                             --argjson requestedPublish ${params.DF_PUBLISH_IMAGES} \
                             --argjson requestedStaging ${params.DF_DEPLOY_STAGING} \
-                            --argjson published ${env.DF_IMAGES_PUBLISHED} \
-                            --argjson stagingDeployed ${env.DF_STAGING_DEPLOYED} \
+                            --argjson published ${imagesPublished} \
+                            --argjson stagingDeployed ${stagingDeployed} \
                             '{releaseMode:\$mode,branch:\$branch,commitSha:\$commitSha,requestedPublish:\$requestedPublish,requestedStaging:\$requestedStaging,published:\$published,stagingDeployed:\$stagingDeployed}' \
                             > "\${WORKSPACE}/release-reports/release-outcome.json"
-                        echo "[DF_PLATFORM] RELEASE_OUTCOME mode=${releaseMode} published=${env.DF_IMAGES_PUBLISHED} stagingDeployed=${env.DF_STAGING_DEPLOYED}"
+                        echo "[DF_PLATFORM] RELEASE_OUTCOME mode=${releaseMode} published=${imagesPublished} stagingDeployed=${stagingDeployed}"
                     """
                 }
             }
