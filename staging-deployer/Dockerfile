@@ -1,6 +1,7 @@
-FROM node:24-alpine
+FROM node:24-alpine3.24
 
-RUN apk add --no-cache docker-cli docker-cli-compose \
+RUN apk upgrade --no-cache \
+  && apk add --no-cache docker-cli docker-cli-compose \
   && mkdir -p /app /repo/.local-secrets/staging/manifests /repo/.local-secrets/staging/backups
 
 WORKDIR /app

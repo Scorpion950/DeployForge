@@ -72,7 +72,7 @@ PreparedDeployment (pinned SHA + config vN + encrypted var refs)
 ## Prerequisites & Local Quick Start
 
 - **Required locally**: Docker Desktop, Windows PowerShell 5.1+ / `pwsh`
-- **Host dev/test tooling**: Node.js `>= 22`, `pnpm@12.18.0` (`package.json`)
+- **Host dev/test tooling**: Node.js `>= 22`, `pnpm@12.29.0` (`package.json`)
 
 ```powershell
 Set-Location -LiteralPath 'E:\My Projects\DeployForge'

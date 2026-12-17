@@ -627,7 +627,7 @@ export class QueueService implements OnModuleInit, OnModuleDestroy {
       return { redis: 'down', queue: 'down' };
     }
 
-    let redisUp = false;
+    let redisUp: boolean;
     try {
       const pong = await Promise.race([
         this.redisClient.ping(),

@@ -1,4 +1,4 @@
-FROM jenkins/jenkins:lts-jdk17
+FROM jenkins/jenkins:2.580.3-lts-jdk25
 
 USER root
 COPY jenkins/controller/plugins.txt /usr/share/jenkins/ref/plugins.txt
@@ -10,7 +10,9 @@ COPY jenkins/controller/jenkins.yaml /usr/share/jenkins/ref/casc_configs/jenkins
 
 RUN chown -R jenkins:jenkins /usr/share/jenkins/ref/pipelines /usr/share/jenkins/ref/casc_configs
 
-ENV JAVA_OPTS="-Djenkins.install.runSetupWizard=false -Dcasc.jenkins.config=/usr/share/jenkins/ref/casc_configs/jenkins.yaml -Xms256m -Xmx768m"
-ENV CASC_JENKINS_CONFIG="/usr/share/jenkins/ref/casc_configs/jenkins.yaml"
+ENV JAVA_OPTS="-Djenkins.install.runSetupWizard=false -Dcasc.jenkins.config=/usr/share/jenkins/ref/casc_configs/jenkins.yaml -Xms256m -Xmx768m" \
+    CASC_JENKINS_CONFIG="/usr/share/jenkins/ref/casc_configs/jenkins.yaml" \
+    PLUGINS_FORCE_UPGRADE="true" \
+    TRY_UPGRADE_IF_NO_MARKER="true"
 
 USER jenkins

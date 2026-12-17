@@ -27,9 +27,9 @@ function Start-DisposableDbAndRedis {
   finally {
     $ErrorActionPreference = $prevEap
   }
-  docker run -d --name df-accept-pg -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=deployforge_accept -p "127.0.0.1:${PgPort}:5432" postgres:16-alpine | Out-Null
+  docker run -d --name df-accept-pg -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=deployforge_accept -p "127.0.0.1:${PgPort}:5432" postgres:16.16-alpine | Out-Null
   if ($LASTEXITCODE -ne 0) { throw 'Failed to start disposable PostgreSQL container.' }
-  docker run -d --name df-accept-redis -p "127.0.0.1:${RedisPort}:6379" redis:7-alpine | Out-Null
+  docker run -d --name df-accept-redis -p "127.0.0.1:${RedisPort}:6379" redis:8.8.6-alpine | Out-Null
   if ($LASTEXITCODE -ne 0) { throw 'Failed to start disposable Redis container.' }
 
   $pgReady = $false
@@ -81,7 +81,7 @@ switch ($Group) {
 
     try {
       Start-DisposableDbAndRedis
-      pnpm --filter @deployforge/database exec prisma migrate deploy
+      pnpm --filter @deployforge/database exec prisma migrate deploy --config=./prisma.config.mjs --schema=./prisma/schema.prisma
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       pnpm --filter @deployforge/api test

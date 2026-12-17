@@ -175,7 +175,7 @@ export function buildStagedContextPlan(params: {
     );
   }
 
-  let hasZeroDependencies = false;
+  let hasZeroDependencies: boolean;
   if (pkgEntry) {
     try {
       const parsedPkg = JSON.parse(pkgEntry.content.toString('utf8')) as {

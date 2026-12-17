@@ -37,6 +37,7 @@
 node_modules/
 dist/
 build/
+packages/database/src/generated/
 coverage/
 .cache/
 .turbo/

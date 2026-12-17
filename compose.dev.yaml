@@ -8,7 +8,7 @@ x-logging: &default-logging
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16.16-alpine
     restart: unless-stopped
     logging: *default-logging
     environment:
@@ -30,7 +30,7 @@ services:
       start_period: 5s
 
   redis:
-    image: redis:7-alpine
+    image: redis:8.8.6-alpine
     restart: unless-stopped
     logging: *default-logging
     command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
@@ -64,7 +64,7 @@ services:
         condition: service_healthy
 
   registry:
-    image: registry:2
+    image: registry:3.1.4
     restart: unless-stopped
     logging: *default-logging
     environment:
@@ -87,7 +87,7 @@ services:
       start_period: 5s
 
   buildkit:
-    image: moby/buildkit:v0.21.0-rootless
+    image: moby/buildkit:v0.35.2-rootless
     restart: unless-stopped
     logging: *default-logging
     command:

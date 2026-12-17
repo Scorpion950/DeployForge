@@ -4,7 +4,7 @@ WORKDIR /repo
 
 RUN apk add --no-cache python3 make g++ openssl \
   && corepack enable \
-  && corepack prepare pnpm@12.18.0 --activate
+  && corepack prepare pnpm@12.29.0 --activate
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY packages/contracts/package.json ./packages/contracts/package.json
@@ -23,10 +23,7 @@ COPY apps/api ./apps/api
 
 RUN pnpm --filter @deployforge/contracts build \
   && pnpm --filter @deployforge/database build \
-  && pnpm --filter @deployforge/api build \
-  && PRISMA_CLIENT_PKG=$(node -e "console.log(require.resolve('@prisma/client/package.json', { paths: ['/repo/packages/database'] }))") \
-  && mkdir -p /tmp/prisma-generated \
-  && cp -a "$(dirname "${PRISMA_CLIENT_PKG}")/../.prisma" /tmp/prisma-generated/.prisma
+  && pnpm --filter @deployforge/api build
 
 FROM node:24-alpine3.24 AS migrate-deps
 
@@ -34,7 +31,7 @@ WORKDIR /repo
 
 RUN apk add --no-cache openssl \
   && corepack enable \
-  && corepack prepare pnpm@12.18.0 --activate
+  && corepack prepare pnpm@12.29.0 --activate
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY packages/contracts/package.json ./packages/contracts/package.json
@@ -59,9 +56,12 @@ COPY --from=migrate-deps /repo/package.json /repo/pnpm-workspace.yaml ./
 COPY --from=migrate-deps /repo/node_modules ./node_modules
 COPY --from=migrate-deps /repo/packages/database/package.json ./packages/database/package.json
 COPY --from=migrate-deps /repo/packages/database/node_modules ./packages/database/node_modules
+COPY packages/database/prisma.config.mjs ./packages/database/prisma.config.mjs
 COPY packages/database/prisma ./packages/database/prisma
 
-CMD ["./packages/database/node_modules/.bin/prisma", "migrate", "deploy", "--schema=./packages/database/prisma/schema.prisma"]
+RUN ./packages/database/node_modules/.bin/prisma --version
+
+CMD ["./packages/database/node_modules/.bin/prisma", "migrate", "deploy", "--config=./packages/database/prisma.config.mjs", "--schema=./packages/database/prisma/schema.prisma"]
 
 FROM node:24-alpine3.24 AS prod-deps
 
@@ -69,7 +69,7 @@ WORKDIR /repo
 
 RUN apk add --no-cache openssl \
   && corepack enable \
-  && corepack prepare pnpm@12.18.0 --activate
+  && corepack prepare pnpm@12.29.0 --activate
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY packages/contracts/package.json ./packages/contracts/package.json
@@ -81,13 +81,6 @@ COPY apps/infra-worker/package.json ./apps/infra-worker/package.json
 COPY apps/aws-runtime-worker/package.json ./apps/aws-runtime-worker/package.json
 
 RUN pnpm --filter @deployforge/api... install --prod --frozen-lockfile
-
-COPY --from=builder /tmp/prisma-generated/.prisma /tmp/prisma-generated/.prisma
-
-RUN PRISMA_CLIENT_PKG=$(node -e "console.log(require.resolve('@prisma/client/package.json', { paths: ['/repo/packages/database'] }))") \
-  && rm -rf "$(dirname "${PRISMA_CLIENT_PKG}")/../.prisma" \
-  && cp -a /tmp/prisma-generated/.prisma "$(dirname "${PRISMA_CLIENT_PKG}")/../.prisma" \
-  && rm -rf /tmp/prisma-generated
 
 FROM node:24-alpine3.24 AS runtime
 
@@ -113,6 +106,8 @@ COPY --from=builder /repo/apps/api/dist ./apps/api/dist
 COPY --from=prod-deps /repo/apps/api/node_modules ./apps/api/node_modules
 
 USER node
+
+RUN node -e 'const db = require("./packages/database/dist/index.js"); const argon2 = require("./apps/api/node_modules/argon2"); const client = new db.PrismaClient({ connectionString: "postgresql://build:check@127.0.0.1:5432/buildcheck" }); if (typeof db.PrismaClient !== "function" || typeof client.project?.findMany !== "function" || typeof client.$disconnect !== "function" || typeof argon2.hash !== "function") { throw new Error("Runtime dependency check failed"); } client.$disconnect().catch(() => {});'
 
 EXPOSE 3001
 

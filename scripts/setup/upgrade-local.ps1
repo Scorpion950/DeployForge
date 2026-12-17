@@ -215,7 +215,7 @@ try {
       '-e', "POSTGRES_DB=$rehearseDb",
       '-e', "POSTGRES_USER=$rehearseUser",
       '-e', "POSTGRES_PASSWORD=$rehearsePass",
-      'postgres:16-alpine'
+      'postgres:16.16-alpine'
     ) | Out-Null
 
     if (-not $DryRun) {

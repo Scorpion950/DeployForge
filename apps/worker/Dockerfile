@@ -4,7 +4,7 @@ WORKDIR /repo
 
 RUN apk add --no-cache openssl \
   && corepack enable \
-  && corepack prepare pnpm@12.18.0 --activate
+  && corepack prepare pnpm@12.29.0 --activate
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY packages/contracts/package.json ./packages/contracts/package.json
@@ -23,10 +23,7 @@ COPY apps/worker ./apps/worker
 
 RUN pnpm --filter @deployforge/contracts build \
   && pnpm --filter @deployforge/database build \
-  && pnpm --filter @deployforge/worker build \
-  && PRISMA_CLIENT_PKG=$(node -e "console.log(require.resolve('@prisma/client/package.json', { paths: ['/repo/packages/database'] }))") \
-  && mkdir -p /tmp/prisma-generated \
-  && cp -a "$(dirname "${PRISMA_CLIENT_PKG}")/../.prisma" /tmp/prisma-generated/.prisma
+  && pnpm --filter @deployforge/worker build
 
 FROM node:24-alpine3.24 AS prod-deps
 
@@ -34,7 +31,7 @@ WORKDIR /repo
 
 RUN apk add --no-cache openssl \
   && corepack enable \
-  && corepack prepare pnpm@12.18.0 --activate
+  && corepack prepare pnpm@12.29.0 --activate
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY packages/contracts/package.json ./packages/contracts/package.json
@@ -46,13 +43,6 @@ COPY apps/infra-worker/package.json ./apps/infra-worker/package.json
 COPY apps/aws-runtime-worker/package.json ./apps/aws-runtime-worker/package.json
 
 RUN pnpm --filter @deployforge/worker... install --prod --frozen-lockfile
-
-COPY --from=builder /tmp/prisma-generated/.prisma /tmp/prisma-generated/.prisma
-
-RUN PRISMA_CLIENT_PKG=$(node -e "console.log(require.resolve('@prisma/client/package.json', { paths: ['/repo/packages/database'] }))") \
-  && rm -rf "$(dirname "${PRISMA_CLIENT_PKG}")/../.prisma" \
-  && cp -a /tmp/prisma-generated/.prisma "$(dirname "${PRISMA_CLIENT_PKG}")/../.prisma" \
-  && rm -rf /tmp/prisma-generated
 
 FROM node:24-alpine3.24 AS runtime
 
@@ -80,5 +70,7 @@ COPY --from=prod-deps /repo/apps/worker/node_modules ./apps/worker/node_modules
 RUN mkdir -p /var/deployforge-staging && chown -R node:node /var/deployforge-staging
 
 USER node
+
+RUN node -e 'const db = require("./packages/database/dist/index.js"); const client = new db.PrismaClient({ connectionString: "postgresql://build:check@127.0.0.1:5432/buildcheck" }); if (typeof db.PrismaClient !== "function" || typeof client.project?.findMany !== "function" || typeof client.$disconnect !== "function") { throw new Error("Runtime dependency check failed"); } client.$disconnect().catch(() => {});'
 
 CMD ["node", "apps/worker/dist/main.js"]

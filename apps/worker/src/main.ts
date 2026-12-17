@@ -40,6 +40,7 @@ async function verifyDependencies(
     const reason = error instanceof Error ? error.message : 'unknown database error';
     throw new Error(
       `PostgreSQL is unavailable or migrations have not completed (${reason}). Verify DATABASE_URL and run migrations before starting worker.`,
+      { cause: error },
     );
   }
 
@@ -58,6 +59,7 @@ async function verifyDependencies(
     const reason = error instanceof Error ? error.message : 'unknown Redis error';
     throw new Error(
       `Redis is unavailable (${reason}). Verify REDIS_URL and ensure Redis is healthy.`,
+      { cause: error },
     );
   }
 }

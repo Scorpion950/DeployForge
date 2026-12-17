@@ -166,3 +166,200 @@ export function buildImmutableImageRef(registryPullHost, imageEntry) {
   const host = String(registryPullHost || '127.0.0.1:5050').trim().replace(/\/+$/, '');
   return `${host}/${imageEntry.repository}@${imageEntry.digest}`;
 }
+
+export function verifyRawManifestDigest(rawManifestBytes, expectedDigest) {
+  if (typeof expectedDigest !== 'string' || !SHA256_DIGEST_RE.test(expectedDigest)) {
+    throw new Error(`Invalid expected manifest digest: ${String(expectedDigest)}`);
+  }
+  const buf = Buffer.isBuffer(rawManifestBytes)
+    ? rawManifestBytes
+    : Buffer.from(rawManifestBytes);
+  const actualDigest = `sha256:${crypto.createHash('sha256').update(buf).digest('hex')}`;
+  if (actualDigest !== expectedDigest) {
+    throw new Error(
+      `Raw manifest digest mismatch: expected ${expectedDigest}, got ${actualDigest}`,
+    );
+  }
+  return { verified: true, actualDigest, expectedDigest };
+}
+
+function makeScannerErrorSummary(component, digest, quarantineReference, reason, os = null) {
+  return {
+    component,
+    digest: digest || 'unknown',
+    quarantineReference: quarantineReference || '',
+    completed: false,
+    policyOutcome: 'SCANNER_ERROR',
+    policyReason: reason,
+    scannerError: reason,
+    os,
+    criticalCount: null,
+    highCount: null,
+    mediumCount: null,
+    lowCount: null,
+    unknownCount: null,
+    findings: [],
+  };
+}
+
+export function evaluateTrivyGateReports({
+  components,
+  execMetaByComponent,
+  reportsByComponent,
+  failOnCritical = true,
+  maxHigh = -1,
+  requireAllRequiredComponents = true,
+}) {
+  const requested = Array.isArray(components) ? components : [];
+  const summaries = [];
+  let gateBlocked = false;
+  const missingComponents = requireAllRequiredComponents
+    ? REQUIRED_RELEASE_COMPONENTS.filter((c) => !requested.includes(c))
+    : [];
+  if (missingComponents.length > 0) {
+    gateBlocked = true;
+  }
+
+  for (const comp of requested) {
+    const execMeta = execMetaByComponent?.[comp];
+    if (!execMeta || typeof execMeta !== 'object') {
+      gateBlocked = true;
+      summaries.push(
+        makeScannerErrorSummary(comp, 'unknown', '', 'Missing Trivy execution metadata'),
+      );
+      continue;
+    }
+
+    const digest = String(execMeta.digest || '');
+    const expectedRef = String(execMeta.quarantineReference || '');
+    if (!SHA256_DIGEST_RE.test(digest)) {
+      gateBlocked = true;
+      summaries.push(
+        makeScannerErrorSummary(comp, digest, expectedRef, `Invalid quarantine digest "${digest}"`),
+      );
+      continue;
+    }
+
+    if (execMeta.exitCode !== 0) {
+      gateBlocked = true;
+      summaries.push(
+        makeScannerErrorSummary(
+          comp,
+          digest,
+          expectedRef,
+          `Trivy exited with code ${execMeta.exitCode}`,
+        ),
+      );
+      continue;
+    }
+
+    const rawReport = reportsByComponent?.[comp];
+    if (typeof rawReport !== 'string' || rawReport.trim().length === 0) {
+      gateBlocked = true;
+      summaries.push(
+        makeScannerErrorSummary(comp, digest, expectedRef, 'Missing or empty Trivy JSON report'),
+      );
+      continue;
+    }
+
+    let report = null;
+    try {
+      report = JSON.parse(rawReport);
+    } catch {
+      report = null;
+    }
+
+    if (!report || typeof report !== 'object' || !Array.isArray(report.Results)) {
+      gateBlocked = true;
+      summaries.push(
+        makeScannerErrorSummary(
+          comp,
+          digest,
+          expectedRef,
+          'Malformed Trivy JSON report (missing Results array)',
+        ),
+      );
+      continue;
+    }
+
+    const artifactName = String(report.ArtifactName || '');
+    const repoDigests = Array.isArray(report.Metadata?.RepoDigests)
+      ? report.Metadata.RepoDigests.map(String)
+      : [];
+    const expectedRepoSuffix = `df-platform-quarantine/${comp}@${digest}`;
+    const digestMatches =
+      artifactName === expectedRef ||
+      artifactName.endsWith(`/${expectedRepoSuffix}`) ||
+      repoDigests.some((d) => d === expectedRef || d.endsWith(`/${expectedRepoSuffix}`));
+
+    if (!digestMatches) {
+      gateBlocked = true;
+      summaries.push(
+        makeScannerErrorSummary(
+          comp,
+          digest,
+          expectedRef,
+          `Report digest mismatch (expected ${expectedRef}, artifact=${artifactName || 'none'})`,
+          report.Metadata?.OS || null,
+        ),
+      );
+      continue;
+    }
+
+    const counts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0, UNKNOWN: 0 };
+    const findings = [];
+    for (const result of report.Results) {
+      for (const vuln of result.Vulnerabilities || []) {
+        const sev = String(vuln.Severity || 'UNKNOWN').toUpperCase();
+        counts[sev] = (counts[sev] || 0) + 1;
+        if (sev === 'CRITICAL' || sev === 'HIGH') {
+          findings.push({
+            severity: sev,
+            vulnerabilityId: vuln.VulnerabilityID || 'UNKNOWN',
+            packageName: vuln.PkgName || 'unknown',
+            installedVersion: vuln.InstalledVersion || 'unknown',
+            fixedVersion: vuln.FixedVersion || 'unfixed',
+            type: result.Type || 'unknown',
+            location: vuln.PkgPath || result.Target || '',
+          });
+        }
+      }
+    }
+    findings.sort((a, b) => {
+      if (a.severity !== b.severity) return a.severity === 'CRITICAL' ? -1 : 1;
+      if (a.packageName !== b.packageName) return a.packageName.localeCompare(b.packageName);
+      return a.vulnerabilityId.localeCompare(b.vulnerabilityId);
+    });
+
+    let policyOutcome = 'PASSED';
+    let policyReason = 'Passed Trivy security policy';
+    if (failOnCritical && counts.CRITICAL > 0) {
+      policyOutcome = 'FAILED_POLICY';
+      policyReason = `${counts.CRITICAL} CRITICAL vulnerabilities exceed limit 0`;
+      gateBlocked = true;
+    } else if (maxHigh >= 0 && counts.HIGH > maxHigh) {
+      policyOutcome = 'FAILED_POLICY';
+      policyReason = `${counts.HIGH} HIGH vulnerabilities exceed limit ${maxHigh}`;
+      gateBlocked = true;
+    }
+
+    summaries.push({
+      component: comp,
+      digest,
+      quarantineReference: expectedRef,
+      completed: true,
+      policyOutcome,
+      policyReason,
+      scannerError: null,
+      os: report.Metadata?.OS || null,
+      criticalCount: counts.CRITICAL,
+      highCount: counts.HIGH,
+      mediumCount: counts.MEDIUM,
+      lowCount: counts.LOW,
+      unknownCount: counts.UNKNOWN,
+      findings,
+    });
+  }
+
+  return { gateBlocked, summaries, missingComponents };
+}

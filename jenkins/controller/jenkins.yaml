@@ -42,9 +42,7 @@ jenkins:
               - "Overall/Read"
               - "Agent/Connect"
 
-  crumbIssuer:
-    standard:
-      excludeClientIPFromCrumb: true
+  crumbIssuer: "standard"
 
   nodes:
     - permanent:
@@ -109,7 +107,7 @@ jobs:
         displayName('DeployForge Platform Release')
         description('Trusted operator pipeline to verify, build, scan, publish immutable first-party digests, and promote DeployForge itself to isolated local staging.')
         parameters {
-          stringParam('DF_RELEASE_BRANCH', 'feat/platform-foundation', 'Protected DeployForge platform branch (feat/platform-foundation or main)')
+          stringParam('DF_RELEASE_BRANCH', 'main', 'Protected DeployForge platform branch (main)')
           stringParam('DF_TARGET_COMMIT_SHA', '', 'Optional pinned 40-char Git commit SHA to enforce')
           booleanParam('DF_PUBLISH_IMAGES', false, 'Prompt operator approval before promoting scanned quarantine digests to df-platform-release')
           booleanParam('DF_DEPLOY_STAGING', false, 'Prompt operator approval before deploying verified manifest to isolated local staging')

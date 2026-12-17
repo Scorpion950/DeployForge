@@ -1,4 +1,4 @@
-FROM node:24-bookworm-slim AS builder
+FROM node:24-trixie-slim AS builder
 
 WORKDIR /repo
 
@@ -6,7 +6,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   ca-certificates curl \
   && rm -rf /var/lib/apt/lists/* \
   && corepack enable \
-  && corepack prepare pnpm@12.18.0 --activate
+  && corepack prepare pnpm@12.29.0 --activate
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY packages/contracts/package.json ./packages/contracts/package.json
@@ -25,12 +25,9 @@ COPY apps/aws-runtime-worker ./apps/aws-runtime-worker
 
 RUN pnpm --filter @deployforge/contracts build \
   && pnpm --filter @deployforge/database build \
-  && pnpm --filter @deployforge/aws-runtime-worker build \
-  && PRISMA_CLIENT_PKG=$(node -e "console.log(require.resolve('@prisma/client/package.json', { paths: ['/repo/packages/database'] }))") \
-  && mkdir -p /tmp/prisma-generated \
-  && cp -a "$(dirname "${PRISMA_CLIENT_PKG}")/../.prisma" /tmp/prisma-generated/.prisma
+  && pnpm --filter @deployforge/aws-runtime-worker build
 
-FROM node:24-bookworm-slim AS prod-deps
+FROM node:24-trixie-slim AS prod-deps
 
 WORKDIR /repo
 
@@ -38,7 +35,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   ca-certificates curl \
   && rm -rf /var/lib/apt/lists/* \
   && corepack enable \
-  && corepack prepare pnpm@12.18.0 --activate
+  && corepack prepare pnpm@12.29.0 --activate
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY packages/contracts/package.json ./packages/contracts/package.json
@@ -51,14 +48,7 @@ COPY apps/aws-runtime-worker/package.json ./apps/aws-runtime-worker/package.json
 
 RUN pnpm --filter @deployforge/aws-runtime-worker... install --prod --frozen-lockfile
 
-COPY --from=builder /tmp/prisma-generated/.prisma /tmp/prisma-generated/.prisma
-
-RUN PRISMA_CLIENT_PKG=$(node -e "console.log(require.resolve('@prisma/client/package.json', { paths: ['/repo/packages/database'] }))") \
-  && rm -rf "$(dirname "${PRISMA_CLIENT_PKG}")/../.prisma" \
-  && cp -a /tmp/prisma-generated/.prisma "$(dirname "${PRISMA_CLIENT_PKG}")/../.prisma" \
-  && rm -rf /tmp/prisma-generated
-
-FROM node:24-bookworm-slim AS runtime
+FROM node:24-trixie-slim AS runtime
 
 WORKDIR /repo
 
@@ -92,5 +82,7 @@ RUN mkdir -p /var/deployforge-aws-work /run/secrets/aws-session \
   && rm -rf /repo/apps/aws-runtime-worker/dist/test
 
 USER node
+
+RUN node -e 'const db = require("./packages/database/dist/index.js"); const client = new db.PrismaClient({ connectionString: "postgresql://build:check@127.0.0.1:5432/buildcheck" }); if (typeof db.PrismaClient !== "function" || typeof client.project?.findMany !== "function" || typeof client.$disconnect !== "function") { throw new Error("Runtime dependency check failed"); } client.$disconnect().catch(() => {});'
 
 CMD ["node", "apps/aws-runtime-worker/dist/main.js"]

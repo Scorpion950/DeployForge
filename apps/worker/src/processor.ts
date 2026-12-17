@@ -378,7 +378,7 @@ export class DeploymentValidationProcessor {
       const classified = this.classifyError(error);
       const result = await this.handleValidationFailure(run, claimToken, classified);
       if (result === 'retry') {
-        throw new Error(`${classified.code}: ${classified.message}`);
+        throw new Error(`${classified.code}: ${classified.message}`, { cause: error });
       }
       if (result === 'failed') {
         throw new UnrecoverableError(`${classified.code}: ${classified.message}`);

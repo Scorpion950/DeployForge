@@ -1,6 +1,6 @@
 FROM node:24-bookworm-slim AS nodebin
 
-FROM jenkins/inbound-agent:latest-jdk17
+FROM jenkins/inbound-agent:3398.v6017b_7079644-1-jdk25
 
 USER root
 
@@ -18,12 +18,12 @@ RUN mkdir -p "${COREPACK_HOME}" \
   && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
   && ln -sf /usr/local/lib/node_modules/corepack/dist/corepack.js /usr/local/bin/corepack \
   && corepack enable \
-  && corepack prepare pnpm@12.18.0 --activate \
+  && corepack prepare pnpm@12.29.0 --activate \
   && pnpm --version \
   && chmod -R a+rX "${COREPACK_HOME}"
 
-COPY --from=moby/buildkit:v0.21.0-rootless /usr/bin/buildctl /usr/local/bin/buildctl
-COPY --from=aquasec/trivy:0.60.0 /usr/local/bin/trivy /usr/local/bin/trivy
+COPY --from=moby/buildkit:v0.35.2-rootless /usr/bin/buildctl /usr/local/bin/buildctl
+COPY --from=aquasec/trivy:0.77.0 /usr/local/bin/trivy /usr/local/bin/trivy
 
 COPY jenkins/platform-agent/entrypoint.sh /usr/local/bin/df-platform-agent-entrypoint.sh
 RUN sed -i 's/\r$//' /usr/local/bin/df-platform-agent-entrypoint.sh \

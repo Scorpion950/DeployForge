@@ -310,7 +310,7 @@ export class RuntimeService implements OnModuleInit, OnModuleDestroy {
     appGatewayPort: number;
   }> {
     const config = loadAppConfig();
-    let runtimeRunnerAvailable = false;
+    let runtimeRunnerAvailable: boolean;
     try {
       const res = await fetch(`${config.runtime.runnerUrl}/health`, {
         signal: AbortSignal.timeout(1500),

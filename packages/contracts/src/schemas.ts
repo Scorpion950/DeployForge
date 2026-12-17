@@ -13,20 +13,20 @@ import {
 import { AWS_DEMO_ALLOWED_INSTANCE_TYPES } from './infra-pricing.js';
 
 export const DisplayNameSchema = z
-  .string({ required_error: 'Display name is required.' })
+  .string({ error: 'Display name is required.' })
   .trim()
   .min(2, 'Display name must be at least 2 characters.')
   .max(80, 'Display name must be 80 characters or fewer.');
 
 export const EmailSchema = z
-  .string({ required_error: 'Email address is required.' })
+  .string({ error: 'Email address is required.' })
   .trim()
   .toLowerCase()
   .email('Enter a valid email address.')
   .max(254, 'Email address must be 254 characters or fewer.');
 
 export const PasswordSchema = z
-  .string({ required_error: 'Password is required.' })
+  .string({ error: 'Password is required.' })
   .min(8, 'Password must be at least 8 characters.')
   .max(128, 'Password must be 128 characters or fewer.');
 
@@ -42,7 +42,7 @@ export const LoginSchema = z
   .object({
     email: EmailSchema,
     password: z
-      .string({ required_error: 'Password is required.' })
+      .string({ error: 'Password is required.' })
       .min(1, 'Password is required.')
       .max(128, 'Password must be 128 characters or fewer.'),
   })
@@ -55,7 +55,7 @@ export const UpdateAccountSchema = z
   .strict();
 
 export const ProjectNameSchema = z
-  .string({ required_error: 'Project name is required.' })
+  .string({ error: 'Project name is required.' })
   .trim()
   .min(2, 'Project name must be at least 2 characters.')
   .max(80, 'Project name must be 80 characters or fewer.');
@@ -109,7 +109,7 @@ const RepoRootSchema = z
   .transform((val) => normalizeRepoRelativePath(val));
 
 const RequiredRelativePathSchema = z
-  .string({ required_error: 'Path is required.' })
+  .string({ error: 'Path is required.' })
   .trim()
   .refine((val) => isSafeRepoRelativePath(val, false), {
     message: 'Enter a valid repository-relative path without leading "/" or "..".',
@@ -117,7 +117,7 @@ const RequiredRelativePathSchema = z
   .transform((val) => normalizeRepoRelativePath(val));
 
 const CommandSchema = z
-  .string({ required_error: 'Command is required.' })
+  .string({ error: 'Command is required.' })
   .trim()
   .refine((val) => isSafeCommandString(val), {
     message: 'Enter a single-line command (500 characters or fewer).',
@@ -133,15 +133,17 @@ const OptionalCommandSchema = z
 
 const PortSchema = z
   .number({
-    required_error: 'Container port is required.',
-    invalid_type_error: 'Container port must be a whole number.',
+    error: (iss) =>
+      iss.input === undefined
+        ? 'Container port is required.'
+        : 'Container port must be a whole number.',
   })
   .int('Container port must be a whole number.')
   .min(1, 'Container port must be between 1 and 65535.')
   .max(65535, 'Container port must be between 1 and 65535.');
 
 const HealthCheckPathSchema = z
-  .string({ required_error: 'Health-check path is required.' })
+  .string({ error: 'Health-check path is required.' })
   .trim()
   .refine((val) => isSafeHealthCheckPath(val), {
     message: 'Health-check path must start with "/" and contain no spaces.',
@@ -192,7 +194,7 @@ export const UpsertVariableSchema = z
   .object({
     target: DeployTargetSchema,
     key: z
-      .string({ required_error: 'Variable key is required.' })
+      .string({ error: 'Variable key is required.' })
       .trim()
       .regex(
         ENV_VAR_KEY_REGEX,
@@ -200,7 +202,7 @@ export const UpsertVariableSchema = z
       ),
     isSecret: z.boolean(),
     value: z
-      .string({ required_error: 'Variable value is required.' })
+      .string({ error: 'Variable value is required.' })
       .max(4096, 'Variable value must be 4096 characters or fewer.'),
   })
   .strict()
@@ -210,7 +212,7 @@ export const UpsertVariableSchema = z
   });
 
 export const IdempotencyKeySchema = z
-  .string({ required_error: 'Idempotency key is required.' })
+  .string({ error: 'Idempotency key is required.' })
   .trim()
   .min(8, 'Idempotency key must be at least 8 characters.')
   .max(128, 'Idempotency key must be 128 characters or fewer.')
@@ -226,7 +228,7 @@ export const PrepareDeploymentSchema = z
 export const QueueDeploymentSchema = z
   .object({
     preparedDeploymentId: z
-      .string({ required_error: 'Prepared deployment ID is required.' })
+      .string({ error: 'Prepared deployment ID is required.' })
       .uuid('Prepared deployment ID must be a valid UUID.'),
     idempotencyKey: IdempotencyKeySchema,
     autoStartBuild: z.boolean().optional().default(true),
@@ -237,7 +239,7 @@ export const QueueDeploymentSchema = z
 export const DeployPreparedSchema = z
   .object({
     preparedDeploymentId: z
-      .string({ required_error: 'Prepared deployment ID is required.' })
+      .string({ error: 'Prepared deployment ID is required.' })
       .uuid('Prepared deployment ID must be a valid UUID.'),
     idempotencyKey: IdempotencyKeySchema,
   })
@@ -297,7 +299,7 @@ export const RollbackReleaseSchema = z
     idempotencyKey: IdempotencyKeySchema,
     reason: z.string().trim().max(300).optional().default('Manual rollback requested by owner'),
     confirmRollback: z.literal(true, {
-      errorMap: () => ({ message: 'Confirm rollback before switching traffic.' }),
+      error: 'Confirm rollback before switching traffic.',
     }),
   })
   .strict();
@@ -317,7 +319,7 @@ export const UpdateAutomationRuleSchema = z
     target: DeployTargetSchema,
     enabled: z.boolean(),
     branch: z
-      .string({ required_error: 'Select the exact branch to deploy automatically.' })
+      .string({ error: 'Select the exact branch to deploy automatically.' })
       .trim()
       .min(1, 'Branch is required.')
       .max(120),
@@ -332,7 +334,7 @@ export const ResumeAutomationRuleSchema = z
     target: DeployTargetSchema,
     expectedVersion: z.number().int().nonnegative().optional(),
     confirmResume: z.literal(true, {
-      errorMap: () => ({ message: 'Confirm resuming automatic deployments for future pushes.' }),
+      error: 'Confirm resuming automatic deployments for future pushes.',
     }),
   })
   .strict();
@@ -364,7 +366,7 @@ export const RetryDeploymentRunSchema = z
 export const TrustedRepositorySchema = z
   .object({
     repoFullName: z
-      .string({ required_error: 'Repository full name is required.' })
+      .string({ error: 'Repository full name is required.' })
       .trim()
       .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'Enter repository as owner/name.'),
     notes: z.string().trim().max(300).optional().default(''),
@@ -475,11 +477,11 @@ export const SaveInfraConfigSchema = z
     environmentName: z.literal('aws-demo').default('aws-demo'),
     region: z.literal('ap-south-1').default('ap-south-1'),
     availabilityZone: z
-      .string({ required_error: 'Availability zone is required.' })
+      .string({ error: 'Availability zone is required.' })
       .trim()
       .regex(/^ap-south-1[a-z]$/, 'Select a valid Mumbai Availability Zone (e.g. ap-south-1a).'),
     instanceType: z.enum(AWS_DEMO_ALLOWED_INSTANCE_TYPES, {
-      errorMap: () => ({ message: 'Choose an approved instance type (t3.micro, t3.small, or c7i-flex.large).' }),
+      error: 'Choose an approved instance type (t3.micro, t3.small, or c7i-flex.large).',
     }),
     vpcCidr: z
       .string()
@@ -496,7 +498,7 @@ export const SaveInfraConfigSchema = z
         'Enter a valid private IPv4 subnet CIDR between /20 and /28.',
       ),
     rootVolumeSizeGb: z
-      .number({ invalid_type_error: 'Root EBS size must be a whole number.' })
+      .number({ error: 'Root EBS size must be a whole number.' })
       .int('Root EBS size must be a whole number.')
       .min(30, 'Amazon Linux 2023 requires at least 30 GiB.')
       .max(80, 'Demo EBS volumes are capped at 80 GiB.'),
@@ -584,7 +586,7 @@ export const ApproveInfraPlanSchema = z
   .object({
     note: z.string().trim().max(500).optional().default(''),
     confirmCostAcknowledgement: z.literal(true, {
-      errorMap: () => ({ message: 'Confirm the cost scenarios and unknown charges before approving.' }),
+      error: 'Confirm the cost scenarios and unknown charges before approving.',
     }),
   })
   .strict();
@@ -592,7 +594,7 @@ export const ApproveInfraPlanSchema = z
 export const RejectInfraPlanSchema = z
   .object({
     reason: z
-      .string({ required_error: 'Enter a rejection reason.' })
+      .string({ error: 'Enter a rejection reason.' })
       .trim()
       .min(3, 'Rejection reason must be at least 3 characters.')
       .max(500),

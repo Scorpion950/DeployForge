@@ -4,7 +4,7 @@ pipeline {
     }
 
     parameters {
-        string(name: 'DF_RELEASE_BRANCH', defaultValue: 'feat/platform-foundation', description: 'Protected DeployForge platform branch (feat/platform-foundation or main)')
+        string(name: 'DF_RELEASE_BRANCH', defaultValue: 'main', description: 'Protected DeployForge platform branch (main)')
         string(name: 'DF_TARGET_COMMIT_SHA', defaultValue: '', description: 'Optional pinned 40-char Git commit SHA to enforce')
         booleanParam(name: 'DF_PUBLISH_IMAGES', defaultValue: false, description: 'Prompt for operator approval to promote scanned quarantine digests to df-platform-release')
         booleanParam(name: 'DF_DEPLOY_STAGING', defaultValue: false, description: 'Prompt for separate operator approval to deploy verified manifest to isolated local staging (9081/9083)')
@@ -35,8 +35,8 @@ pipeline {
             steps {
                 script {
                     def branch = params.DF_RELEASE_BRANCH.trim()
-                    if (!(branch in ['feat/platform-foundation', 'main'])) {
-                        error("Blocked: DF_RELEASE_BRANCH '${branch}' is outside the protected platform allowlist.")
+                    if (branch != 'main') {
+                        error("Blocked: DF_RELEASE_BRANCH '${branch}' is outside the protected platform allowlist ('main').")
                     }
                     def pinned = params.DF_TARGET_COMMIT_SHA.trim().toLowerCase()
                     if (pinned && !(pinned ==~ /^[0-9a-f]{40}$/)) {
@@ -88,6 +88,8 @@ pipeline {
                     node --check smoke-runner/server.mjs
                     node --check staging-deployer/server.mjs
                     node --check scripts/release/release-manifest.mjs
+                    node --check scripts/release/check-updates.mjs
+                    node --check scripts/tests/platform-regression.test.mjs
                     node --check scripts/benchmarks/run-benchmarks.mjs
                     sh -n infra/host-runtime/df-runtime-helper.sh
                 '''
@@ -110,6 +112,7 @@ pipeline {
                     pnpm --filter @deployforge/infra-worker exec vitest run test/infra-worker.spec.ts
                     pnpm --filter @deployforge/aws-runtime-worker exec vitest run test/cloudwatch-monitoring.spec.ts test/aws-rollback.spec.ts
                     pnpm --filter @deployforge/web exec vitest run
+                    node scripts/tests/platform-regression.test.mjs
                     if command -v pwsh >/dev/null 2>&1 || command -v powershell.exe >/dev/null 2>&1; then
                         node scripts/tests/upgrade-script.test.mjs
                     else
@@ -135,7 +138,7 @@ pipeline {
                         export AUTH_COOKIE_SECURE=false
                         export INFRA_OPERATOR_EMAILS="operator@deployforge.test"
 
-                        pnpm --filter @deployforge/database exec prisma migrate deploy --schema=./prisma/schema.prisma
+                        pnpm --filter @deployforge/database exec prisma migrate deploy --config=./prisma.config.mjs --schema=./prisma/schema.prisma
                         pnpm --filter @deployforge/api exec vitest run test/security-monitoring.spec.ts test/blue-green-webhook.spec.ts test/upgrade-and-isolation.spec.ts
                         pnpm --filter @deployforge/worker exec vitest run test/blue-green-recovery.spec.ts test/runtime-orchestrator.spec.ts test/staging-isolation.spec.ts
                     fi
@@ -228,6 +231,9 @@ pipeline {
                         COMPONENTS="${COMPONENTS} infra-worker aws-runtime-worker"
                     fi
 
+                    trivy --version
+                    trivy image --download-db-only --no-progress --cache-dir "${TRIVY_CACHE_DIR}"
+
                     for COMP in ${COMPONENTS}; do
                         DIGEST=$(cat "${WORKSPACE}/quarantine/${COMP}.digest")
                         Q_REF="${REGISTRY_HOST}/df-platform-quarantine/${COMP}@${DIGEST}"
@@ -261,7 +267,11 @@ pipeline {
                     node --input-type=module <<'NODE_EOF'
                     import crypto from 'node:crypto';
                     import fs from 'node:fs';
-                    import { computeConfigBundleInfo, computeMigrationRange } from './scripts/release/release-manifest.mjs';
+                    import {
+                      computeConfigBundleInfo,
+                      computeMigrationRange,
+                      evaluateTrivyGateReports,
+                    } from './scripts/release/release-manifest.mjs';
 
                     const ws = process.env.WORKSPACE;
                     const repoRoot = `${ws}/src`;
@@ -282,172 +292,33 @@ pipeline {
                       dbUpdatedAt = null;
                     }
 
-                    const summaries = [];
-                    let gateBlocked = false;
-
+                    const execMetaByComponent = {};
+                    const reportsByComponent = {};
                     for (const comp of components) {
-                      const execMeta = JSON.parse(fs.readFileSync(`${ws}/scans/${comp}-exec.json`, 'utf8'));
-                      const digest = execMeta.digest;
-                      const expectedRef = execMeta.quarantineReference;
-                      const reportPath = `${ws}/scans/${comp}-trivy.json`;
-
-                      let summary;
-
-                      if (execMeta.exitCode !== 0) {
-                        gateBlocked = true;
-                        summary = {
-                          component: comp,
-                          digest,
-                          quarantineReference: expectedRef,
-                          completed: false,
-                          policyOutcome: 'SCANNER_ERROR',
-                          policyReason: `Trivy exited with code ${execMeta.exitCode}`,
-                          scannerError: `Trivy exited with code ${execMeta.exitCode}`,
-                          os: null,
-                          criticalCount: null,
-                          highCount: null,
-                          mediumCount: null,
-                          lowCount: null,
-                          unknownCount: null,
-                          findings: [],
-                        };
-                      } else if (!fs.existsSync(reportPath) || fs.statSync(reportPath).size === 0) {
-                        gateBlocked = true;
-                        summary = {
-                          component: comp,
-                          digest,
-                          quarantineReference: expectedRef,
-                          completed: false,
-                          policyOutcome: 'SCANNER_ERROR',
-                          policyReason: 'Missing or empty Trivy JSON report',
-                          scannerError: 'Missing or empty Trivy JSON report',
-                          os: null,
-                          criticalCount: null,
-                          highCount: null,
-                          mediumCount: null,
-                          lowCount: null,
-                          unknownCount: null,
-                          findings: [],
-                        };
-                      } else {
-                        let report;
-                        try {
-                          report = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
-                        } catch (err) {
-                          report = null;
-                        }
-
-                        if (!report || typeof report !== 'object' || !Array.isArray(report.Results)) {
-                          gateBlocked = true;
-                          summary = {
-                            component: comp,
-                            digest,
-                            quarantineReference: expectedRef,
-                            completed: false,
-                            policyOutcome: 'SCANNER_ERROR',
-                            policyReason: 'Malformed Trivy JSON report (missing Results array)',
-                            scannerError: 'Malformed Trivy JSON report (missing Results array)',
-                            os: null,
-                            criticalCount: null,
-                            highCount: null,
-                            mediumCount: null,
-                            lowCount: null,
-                            unknownCount: null,
-                            findings: [],
-                          };
-                        } else {
-                          const artifactName = String(report.ArtifactName || '');
-                          const repoDigests = Array.isArray(report.Metadata?.RepoDigests)
-                            ? report.Metadata.RepoDigests.map(String)
-                            : [];
-                          const expectedRepoSuffix = `df-platform-quarantine/${comp}@${digest}`;
-                          const digestMatches =
-                            artifactName === expectedRef ||
-                            artifactName.endsWith(`/${expectedRepoSuffix}`) ||
-                            repoDigests.some((d) => d === expectedRef || d.endsWith(`/${expectedRepoSuffix}`));
-
-                          if (!digestMatches) {
-                            gateBlocked = true;
-                            summary = {
-                              component: comp,
-                              digest,
-                              quarantineReference: expectedRef,
-                              completed: false,
-                              policyOutcome: 'SCANNER_ERROR',
-                              policyReason: `Report digest mismatch (expected ${expectedRef}, artifact=${artifactName || 'none'})`,
-                              scannerError: `Report digest mismatch (expected ${expectedRef}, artifact=${artifactName || 'none'})`,
-                              os: report.Metadata?.OS || null,
-                              criticalCount: null,
-                              highCount: null,
-                              mediumCount: null,
-                              lowCount: null,
-                              unknownCount: null,
-                              findings: [],
-                            };
-                          } else {
-                            const counts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0, UNKNOWN: 0 };
-                            const findings = [];
-                            for (const result of report.Results) {
-                              for (const vuln of result.Vulnerabilities || []) {
-                                const sev = String(vuln.Severity || 'UNKNOWN').toUpperCase();
-                                counts[sev] = (counts[sev] || 0) + 1;
-                                if (sev === 'CRITICAL' || sev === 'HIGH') {
-                                  findings.push({
-                                    severity: sev,
-                                    vulnerabilityId: vuln.VulnerabilityID || 'UNKNOWN',
-                                    packageName: vuln.PkgName || 'unknown',
-                                    installedVersion: vuln.InstalledVersion || 'unknown',
-                                    fixedVersion: vuln.FixedVersion || 'unfixed',
-                                    type: result.Type || 'unknown',
-                                    location: vuln.PkgPath || result.Target || '',
-                                  });
-                                }
-                              }
-                            }
-                            findings.sort((a, b) => {
-                              if (a.severity !== b.severity) return a.severity === 'CRITICAL' ? -1 : 1;
-                              if (a.packageName !== b.packageName) return a.packageName.localeCompare(b.packageName);
-                              return a.vulnerabilityId.localeCompare(b.vulnerabilityId);
-                            });
-
-                            let policyOutcome = 'PASSED';
-                            let policyReason = 'Passed Trivy security policy';
-                            if (failOnCritical && counts.CRITICAL > 0) {
-                              policyOutcome = 'FAILED_POLICY';
-                              policyReason = `${counts.CRITICAL} CRITICAL vulnerabilities exceed limit 0`;
-                              gateBlocked = true;
-                            } else if (maxHigh >= 0 && counts.HIGH > maxHigh) {
-                              policyOutcome = 'FAILED_POLICY';
-                              policyReason = `${counts.HIGH} HIGH vulnerabilities exceed limit ${maxHigh}`;
-                              gateBlocked = true;
-                            }
-
-                            summary = {
-                              component: comp,
-                              digest,
-                              quarantineReference: expectedRef,
-                              completed: true,
-                              policyOutcome,
-                              policyReason,
-                              scannerError: null,
-                              os: report.Metadata?.OS || null,
-                              criticalCount: counts.CRITICAL,
-                              highCount: counts.HIGH,
-                              mediumCount: counts.MEDIUM,
-                              lowCount: counts.LOW,
-                              unknownCount: counts.UNKNOWN,
-                              findings,
-                            };
-                          }
-                        }
+                      const execPath = `${ws}/scans/${comp}-exec.json`;
+                      if (fs.existsSync(execPath)) {
+                        execMetaByComponent[comp] = JSON.parse(fs.readFileSync(execPath, 'utf8'));
                       }
+                      const reportPath = `${ws}/scans/${comp}-trivy.json`;
+                      if (fs.existsSync(reportPath)) {
+                        reportsByComponent[comp] = fs.readFileSync(reportPath, 'utf8');
+                      }
+                    }
 
-                      fs.writeFileSync(`${ws}/scans/${comp}-summary.json`, `${JSON.stringify(summary, null, 2)}\n`);
-                      summaries.push(summary);
+                    const { gateBlocked, summaries, missingComponents } = evaluateTrivyGateReports({
+                      components,
+                      execMetaByComponent,
+                      reportsByComponent,
+                      failOnCritical,
+                      maxHigh,
+                      requireAllRequiredComponents: true,
+                    });
 
+                    for (const summary of summaries) {
+                      fs.writeFileSync(`${ws}/scans/${summary.component}-summary.json`, `${JSON.stringify(summary, null, 2)}\n`);
                       const osDesc = summary.os ? `${summary.os.Family || 'unknown'}:${summary.os.Name || 'unknown'}${summary.os.EOSL ? ' (EOSL)' : ''}` : 'unknown';
                       console.log(
-                        `[DF_PLATFORM] Trivy ${comp} (${digest.slice(0, 19)} os=${osDesc}): outcome=${summary.policyOutcome} CRITICAL=${summary.criticalCount ?? 'ERR'} HIGH=${summary.highCount ?? 'ERR'} MEDIUM=${summary.mediumCount ?? 'ERR'} LOW=${summary.lowCount ?? 'ERR'}`,
+                        `[DF_PLATFORM] Trivy ${summary.component} (${summary.digest.slice(0, 19)} os=${osDesc}): outcome=${summary.policyOutcome} CRITICAL=${summary.criticalCount ?? 'ERR'} HIGH=${summary.highCount ?? 'ERR'} MEDIUM=${summary.mediumCount ?? 'ERR'} LOW=${summary.lowCount ?? 'ERR'}`,
                       );
                       if (summary.scannerError) {
                         console.error(`  [ERROR] ${summary.scannerError}`);
@@ -459,11 +330,16 @@ pipeline {
                       }
                     }
 
+                    if (missingComponents.length > 0) {
+                      console.error(`[DF_PLATFORM] Incomplete scan coverage; missing required components: ${missingComponents.join(', ')}`);
+                    }
+
                     const gateReport = {
                       generatedAt: new Date().toISOString(),
                       commitSha,
                       dbUpdatedAt,
                       policy: { failOnCritical, maxHigh },
+                      missingComponents,
                       overallOutcome: gateBlocked ? 'BLOCKED' : 'PASSED',
                       components: summaries,
                     };

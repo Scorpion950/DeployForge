@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { Fragment, type ReactNode } from 'react';
 import { useScrollReveal } from '../landing/useScrollReveal';
 
 export function BlurTextReveal({
@@ -17,14 +17,15 @@ export function BlurTextReveal({
   return (
     <span className={className}>
       {words.map((word, idx) => (
-        <span
-          key={`${word}-${idx}`}
-          className="df-hero-word"
-          style={{ animationDelay: `${baseDelayMs + idx * staggerMs}ms` }}
-        >
-          {word}
-          {idx < words.length - 1 ? '\u00A0' : ''}
-        </span>
+        <Fragment key={`${word}-${idx}`}>
+          <span
+            className="df-hero-word"
+            style={{ animationDelay: `${baseDelayMs + idx * staggerMs}ms` }}
+          >
+            {word}
+          </span>
+          {idx < words.length - 1 ? ' ' : ''}
+        </Fragment>
       ))}
     </span>
   );

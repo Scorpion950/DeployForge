@@ -2,7 +2,7 @@ FROM node:24-alpine3.24 AS builder
 
 WORKDIR /repo
 
-RUN corepack enable && corepack prepare pnpm@12.18.0 --activate
+RUN corepack enable && corepack prepare pnpm@12.29.0 --activate
 
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY packages/contracts/package.json ./packages/contracts/package.json

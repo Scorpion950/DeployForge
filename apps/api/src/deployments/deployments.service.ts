@@ -268,7 +268,7 @@ export class DeploymentsService {
       }
     }
 
-    let registryAvailable = false;
+    let registryAvailable: boolean;
     try {
       const regRes = await fetch(`${config.build.registryUrl}/v2/`, {
         signal: AbortSignal.timeout(2000),

@@ -8,7 +8,7 @@ x-logging: &staging-logging
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16.16-alpine
     restart: unless-stopped
     logging: *staging-logging
     environment:
@@ -30,7 +30,7 @@ services:
       start_period: 5s
 
   redis:
-    image: redis:7-alpine
+    image: redis:8.8.6-alpine
     restart: unless-stopped
     logging: *staging-logging
     command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
