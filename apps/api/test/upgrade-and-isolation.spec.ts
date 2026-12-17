@@ -9,7 +9,12 @@ import { CryptoService } from '../src/crypto/crypto.service';
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = path.resolve(__dirname, '../../..');
-const MIGRATIONS_DIR = path.join(REPO_ROOT, 'packages', 'database', 'prisma', 'migrations');
+const DATABASE_PKG_DIR = path.join(REPO_ROOT, 'packages', 'database');
+const PRISMA_SCHEMA = path.join(DATABASE_PKG_DIR, 'prisma', 'schema.prisma');
+const PRISMA_CLI_JS = require.resolve('prisma/build/index.js', {
+  paths: [DATABASE_PKG_DIR, REPO_ROOT],
+});
+const MIGRATIONS_DIR = path.join(DATABASE_PKG_DIR, 'prisma', 'migrations');
 
 function parseBaseDbUrl(): string {
   const url = process.env.DATABASE_URL || '';
@@ -19,6 +24,36 @@ function parseBaseDbUrl(): string {
     );
   }
   return url;
+}
+
+async function getHostBinaryMajorVersion(bin: string): Promise<number | null> {
+  try {
+    const res = await execFileAsync(bin, ['--version'], { windowsHide: true });
+    const match = /\b(\d+)\.\d+/.exec(res.stdout);
+    return match ? Number(match[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function findPublishedPostgresContainer(host: string, port: string): Promise<string | null> {
+  if (host !== '127.0.0.1' && host !== 'localhost') {
+    return null;
+  }
+  try {
+    const res = await execFileAsync(
+      'docker',
+      ['ps', '--filter', `publish=${port}`, '--format', '{{.Names}}'],
+      { windowsHide: true },
+    );
+    const names = res.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    return names[0] ?? null;
+  } catch {
+    return null;
+  }
 }
 
 describe('Prisma upgrade compatibility (0012 -> 0014 with g2 runtime) and backup/restore rehearsal', () => {
@@ -39,6 +74,7 @@ describe('Prisma upgrade compatibility (0012 -> 0014 with g2 runtime) and backup
   const prismaAdmin = new PrismaClient({ datasources: { db: { url: adminUrl.toString() } } });
   let prismaUpgrade: PrismaClient;
   let prismaRestore: PrismaClient;
+  let pgExecContainer: string | null = null;
 
   beforeAll(async () => {
     await prismaAdmin.$connect();
@@ -48,6 +84,22 @@ describe('Prisma upgrade compatibility (0012 -> 0014 with g2 runtime) and backup
     prismaRestore = new PrismaClient({ datasources: { db: { url: restoreUrl.toString() } } });
     await prismaUpgrade.$connect();
     await prismaRestore.$connect();
+
+    const versionRows = await prismaAdmin.$queryRawUnsafe<Array<{ server_version: string }>>(
+      'SHOW server_version',
+    );
+    const serverMajorMatch = /^(\d+)/.exec(versionRows[0]?.server_version || '');
+    const serverMajor = serverMajorMatch ? Number(serverMajorMatch[1]) : null;
+    const hostDumpMajor = await getHostBinaryMajorVersion('pg_dump');
+    const hostRestoreMajor = await getHostBinaryMajorVersion('pg_restore');
+
+    if (
+      serverMajor !== null &&
+      (hostDumpMajor !== serverMajor || hostRestoreMajor !== serverMajor)
+    ) {
+      const port = parsed.port || '5432';
+      pgExecContainer = await findPublishedPostgresContainer(parsed.hostname, port);
+    }
   });
 
   afterAll(async () => {
@@ -59,6 +111,11 @@ describe('Prisma upgrade compatibility (0012 -> 0014 with g2 runtime) and backup
   });
 
   it('upgrades a 0012 schema carrying active_generation=2 safely through 0014, stays idempotent, and restores with secret decryption intact', async () => {
+    const host = parsed.hostname;
+    const port = parsed.port || '5432';
+    const user = decodeURIComponent(parsed.username);
+    const pass = decodeURIComponent(parsed.password);
+
     // 1. Seed 0001..0012 manually using the checked-in SQL files + _prisma_migrations entries
     const allMigs = fs
       .readdirSync(MIGRATIONS_DIR, { withFileTypes: true })
@@ -85,15 +142,26 @@ describe('Prisma upgrade compatibility (0012 -> 0014 with g2 runtime) and backup
       const sqlPath = path.join(MIGRATIONS_DIR, mig, 'migration.sql');
       const sql = fs.readFileSync(sqlPath, 'utf8');
       const checksum = crypto.createHash('sha256').update(sql).digest('hex');
-      // Execute statements cleanly via psql inside PG if available, else direct raw split fallback
-      const host = parsed.hostname;
-      const port = parsed.port || '5432';
-      const user = decodeURIComponent(parsed.username);
-      const pass = decodeURIComponent(parsed.password);
 
-      await execFileAsync('psql', ['-h', host, '-p', port, '-U', user, '-d', upgradeDbName, '-v', 'ON_ERROR_STOP=1', '-f', sqlPath], {
-        env: { ...process.env, PGPASSWORD: pass },
-      });
+      if (pgExecContainer) {
+        const psqlProc = execFileAsync(
+          'docker',
+          ['exec', '-i', pgExecContainer, 'psql', '-U', user, '-d', upgradeDbName, '-v', 'ON_ERROR_STOP=1'],
+          { windowsHide: true },
+        );
+        psqlProc.child.stdin?.end(sql);
+        await psqlProc;
+      } else {
+        await execFileAsync(
+          'psql',
+          ['-h', host, '-p', port, '-U', user, '-d', upgradeDbName, '-v', 'ON_ERROR_STOP=1', '-f', sqlPath],
+          {
+            env: { ...process.env, PGPASSWORD: pass },
+            windowsHide: true,
+          },
+        );
+      }
+
       await prismaUpgrade.$executeRawUnsafe(
         `INSERT INTO "_prisma_migrations" (id, checksum, finished_at, migration_name, applied_steps_count) VALUES ($1, $2, now(), $3, 1)`,
         crypto.randomUUID(),
@@ -167,14 +235,15 @@ describe('Prisma upgrade compatibility (0012 -> 0014 with g2 runtime) and backup
     );
 
     // 3. Apply pending migrations (0013 + 0014) via prisma migrate deploy, then re-run to verify idempotence
-    await execFileAsync('pnpm', ['--filter', '@deployforge/database', 'exec', 'prisma', 'migrate', 'deploy'], {
-      cwd: REPO_ROOT,
-      env: { ...process.env, DATABASE_URL: upgradeUrl.toString() },
-    });
-    await execFileAsync('pnpm', ['--filter', '@deployforge/database', 'exec', 'prisma', 'migrate', 'deploy'], {
-      cwd: REPO_ROOT,
-      env: { ...process.env, DATABASE_URL: upgradeUrl.toString() },
-    });
+    const runPrismaMigrateDeploy = () =>
+      execFileAsync(process.execPath, [PRISMA_CLI_JS, 'migrate', 'deploy', '--schema', PRISMA_SCHEMA], {
+        cwd: DATABASE_PKG_DIR,
+        env: { ...process.env, DATABASE_URL: upgradeUrl.toString() },
+        windowsHide: true,
+      });
+
+    await runPrismaMigrateDeploy();
+    await runPrismaMigrateDeploy();
 
     const upgradedRt = await prismaUpgrade.applicationRuntime.findUniqueOrThrow({ where: { id: runtimeId } });
     expect(upgradedRt.activeGeneration).toBe(2);
@@ -190,22 +259,47 @@ describe('Prisma upgrade compatibility (0012 -> 0014 with g2 runtime) and backup
     expect(releases[0]!.releaseMarker).toBe('legacy-g2');
 
     // 4. Backup via pg_dump and restore into disposable restoreDbName, then verify secret decryption
-    const host = parsed.hostname;
-    const port = parsed.port || '5432';
-    const user = decodeURIComponent(parsed.username);
-    const pass = decodeURIComponent(parsed.password);
-    const dumpRes = await execFileAsync('pg_dump', ['-h', host, '-p', port, '-U', user, '-d', upgradeDbName, '-Fc'], {
-      env: { ...process.env, PGPASSWORD: pass },
-      encoding: 'buffer',
-      maxBuffer: 16 * 1024 * 1024,
-    });
+    const dumpRes = pgExecContainer
+      ? await execFileAsync(
+          'docker',
+          ['exec', '-i', pgExecContainer, 'pg_dump', '-U', user, '-d', upgradeDbName, '-Fc'],
+          { encoding: 'buffer', maxBuffer: 16 * 1024 * 1024, windowsHide: true },
+        )
+      : await execFileAsync(
+          'pg_dump',
+          ['-h', host, '-p', port, '-U', user, '-d', upgradeDbName, '-Fc'],
+          {
+            env: { ...process.env, PGPASSWORD: pass },
+            encoding: 'buffer',
+            maxBuffer: 16 * 1024 * 1024,
+            windowsHide: true,
+          },
+        );
     expect(dumpRes.stdout.length).toBeGreaterThan(0);
 
-    const restoreProc = execFileAsync(
-      'pg_restore',
-      ['--no-owner', '--no-acl', '-h', host, '-p', port, '-U', user, '-d', restoreDbName],
-      { env: { ...process.env, PGPASSWORD: pass } },
-    );
+    const restoreProc = pgExecContainer
+      ? execFileAsync(
+          'docker',
+          [
+            'exec',
+            '-i',
+            pgExecContainer,
+            'pg_restore',
+            '--no-owner',
+            '--no-acl',
+            '--exit-on-error',
+            '-U',
+            user,
+            '-d',
+            restoreDbName,
+          ],
+          { windowsHide: true },
+        )
+      : execFileAsync(
+          'pg_restore',
+          ['--no-owner', '--no-acl', '--exit-on-error', '-h', host, '-p', port, '-U', user, '-d', restoreDbName],
+          { env: { ...process.env, PGPASSWORD: pass }, windowsHide: true },
+        );
     restoreProc.child.stdin?.end(dumpRes.stdout);
     await restoreProc;
 

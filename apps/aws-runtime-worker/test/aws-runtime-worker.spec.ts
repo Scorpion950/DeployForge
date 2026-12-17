@@ -335,6 +335,15 @@ describe('aws-runtime-worker unit controls', () => {
         ]),
         updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       },
+      deploymentRelease: {
+        findMany: vi.fn().mockResolvedValue([
+          {
+            id: 'rel-1',
+            generation: 1,
+            imageDigest: recoveryDigest,
+          },
+        ]),
+      },
     } as unknown as import('@deployforge/database').PrismaClient;
 
     const invRunner: CommandRunner = {

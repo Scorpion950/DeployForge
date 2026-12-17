@@ -810,8 +810,11 @@ describe('DeployForge web UI', () => {
     expect(screen.queryByRole('button', { name: 'Retry run' })).not.toBeInTheDocument();
     expect(screen.getByText('Queued LOCAL run from prepared snapshot.')).toBeInTheDocument();
 
-    const stream = FakeEventSource.instances[0];
+    const stream = FakeEventSource.instances.find((inst) =>
+      inst.url.includes(`/runs/${queuedRun.id}/events/stream`),
+    );
     expect(stream).toBeDefined();
+    if (!stream) throw new Error('Expected run events SSE subscription.');
 
     // Replayed duplicate seq=1 event must be deduplicated; new seq=2 & terminal state update UI
     await act(async () => {
@@ -2438,7 +2441,7 @@ describe('DeployForge web UI', () => {
     const view1 = renderWithRoute(['/projects/proj-1?tab=infrastructure']);
     expect(await screen.findByText('AWS infrastructure is disabled by default')).toBeInTheDocument();
     expect(screen.getByText('Disabled (safe default)')).toBeInTheDocument();
-    expect(screen.getByText(/Unknown \(usage\)/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/Unknown \(usage\)/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByRole('button', { name: 'Request Terraform plan' })).toBeDisabled();
     view1.unmount();
 

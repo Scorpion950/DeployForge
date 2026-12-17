@@ -19,21 +19,46 @@ Set-Location -LiteralPath $repoRoot
 
 function Start-DisposableDbAndRedis {
   param([string]$PgPort = '55442', [string]$RedisPort = '56389')
-  docker rm -f df-accept-pg df-accept-redis 2>$null | Out-Null
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    docker rm -f df-accept-pg df-accept-redis 2>$null | Out-Null
+  }
+  finally {
+    $ErrorActionPreference = $prevEap
+  }
   docker run -d --name df-accept-pg -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=deployforge_accept -p "127.0.0.1:${PgPort}:5432" postgres:16-alpine | Out-Null
   if ($LASTEXITCODE -ne 0) { throw 'Failed to start disposable PostgreSQL container.' }
   docker run -d --name df-accept-redis -p "127.0.0.1:${RedisPort}:6379" redis:7-alpine | Out-Null
   if ($LASTEXITCODE -ne 0) { throw 'Failed to start disposable Redis container.' }
 
-  for ($i = 0; $i -lt 30; $i++) {
-    docker exec df-accept-pg pg_isready -U postgres -d deployforge_accept 2>$null | Out-Null
-    if ($LASTEXITCODE -eq 0) { break }
-    Start-Sleep -Milliseconds 500
+  $pgReady = $false
+  $ErrorActionPreference = 'Continue'
+  try {
+    for ($i = 0; $i -lt 60; $i++) {
+      docker exec df-accept-pg pg_isready -U postgres -d deployforge_accept 2>$null | Out-Null
+      if ($LASTEXITCODE -eq 0) {
+        $pgReady = $true
+        break
+      }
+      Start-Sleep -Milliseconds 500
+    }
   }
+  finally {
+    $ErrorActionPreference = $prevEap
+  }
+  if (-not $pgReady) { throw 'Disposable PostgreSQL container failed to become ready.' }
 }
 
 function Stop-DisposableDbAndRedis {
-  docker rm -f df-accept-pg df-accept-redis 2>$null | Out-Null
+  $prevEap = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    docker rm -f df-accept-pg df-accept-redis 2>$null | Out-Null
+  }
+  finally {
+    $ErrorActionPreference = $prevEap
+  }
 }
 
 switch ($Group) {
