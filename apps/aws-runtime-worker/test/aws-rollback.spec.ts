@@ -43,9 +43,9 @@ function makeConfig(baseDir: string): AwsRuntimeWorkerConfig {
 
 function makeAwsMockRunner(options: { instanceState: 'running' | 'stopped'; ssmStatus?: string }): {
   runner: CommandRunner;
-  calls: Array<{ cmd: string; args: string[] }>;
+  calls: Array<{ cmd: string; args: readonly string[] }>;
 } {
-  const calls: Array<{ cmd: string; args: string[] }> = [];
+  const calls: Array<{ cmd: string; args: readonly string[] }> = [];
   const runner: CommandRunner = {
     exec: async (cmd, args): Promise<CommandRunResult> => {
       calls.push({ cmd, args });
@@ -318,6 +318,7 @@ describe('aws-runtime-worker rollback & ECR inventory guards', () => {
       runtimeOperationEvent: { create: async () => ({ seq: 1 }) },
     } as unknown as Parameters<typeof AwsRuntimeProcessor['prototype']['processRuntimeOperationJob']>[never];
 
+    const digestA = `sha256:${'a'.repeat(64)}`;
     const cfgDigest = `sha256:${'c'.repeat(64)}`;
     const layerDigest = `sha256:${'d'.repeat(64)}`;
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {

@@ -20,6 +20,12 @@ const RUNTIME_RUNNER_CONTAINER = (
 const APP_GATEWAY_HOST = (process.env.APP_GATEWAY_HOST || 'app-gateway').trim();
 const APP_GATEWAY_PORT = Number(process.env.APP_GATEWAY_INTERNAL_PORT || 80);
 const TOKEN_FILE = (process.env.RUNTIME_RUNNER_TOKEN_FILE || '/run/secrets/runtime/runner_token').trim();
+const RUNTIME_SCOPE = (process.env.RUNTIME_SCOPE || 'dev').trim().toLowerCase();
+if (!/^[a-z0-9-]{1,16}$/.test(RUNTIME_SCOPE)) {
+  throw new Error('RUNTIME_SCOPE must match /^[a-z0-9-]{1,16}$/.');
+}
+const IS_DEFAULT_DEV_SCOPE = RUNTIME_SCOPE === 'dev';
+const ROUTE_FILE_PREFIX = IS_DEFAULT_DEV_SCOPE ? 'df-route-' : `df-${RUNTIME_SCOPE}-route-`;
 
 const VALID_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VALID_REPO_RE = /^df-[0-9a-f-]{8,64}$/;
@@ -55,15 +61,31 @@ function projectShortId(projectId) {
 }
 
 function networkNameForProject(projectId) {
-  return `df-net-${projectShortId(projectId)}`;
+  return IS_DEFAULT_DEV_SCOPE
+    ? `df-net-${projectShortId(projectId)}`
+    : `df-${RUNTIME_SCOPE}-net-${projectShortId(projectId)}`;
 }
 
 function containerNameForGeneration(projectId, generation) {
-  return `df-app-${projectShortId(projectId)}-g${generation}`;
+  return IS_DEFAULT_DEV_SCOPE
+    ? `df-app-${projectShortId(projectId)}-g${generation}`
+    : `df-${RUNTIME_SCOPE}-app-${projectShortId(projectId)}-g${generation}`;
 }
 
 function routeFilePathForProject(projectId) {
-  return path.join(ROUTES_DIR, `df-route-${projectId.toLowerCase()}.conf`);
+  return path.join(ROUTES_DIR, `${ROUTE_FILE_PREFIX}${projectId.toLowerCase()}.conf`);
+}
+
+function containerNameRegexForScope() {
+  return IS_DEFAULT_DEV_SCOPE
+    ? /^df-app-[a-f0-9]{12}-g\d+$/
+    : new RegExp(`^df-${RUNTIME_SCOPE}-app-[a-f0-9]{12}-g\\d+$`);
+}
+
+function containerPrefixForProject(projectId) {
+  return IS_DEFAULT_DEV_SCOPE
+    ? `df-app-${projectShortId(projectId)}-g`
+    : `df-${RUNTIME_SCOPE}-app-${projectShortId(projectId)}-g`;
 }
 
 async function runDocker(args, timeoutMs = 45_000) {
@@ -175,6 +197,8 @@ async function ensureProjectNetworkConnected(networkName) {
         '--internal',
         '--label',
         'deployforge.managed=true',
+        '--label',
+        `deployforge.scope=${RUNTIME_SCOPE}`,
         networkName,
       ],
       10_000,
@@ -203,26 +227,29 @@ async function disconnectServicesAndRemoveNetwork(networkName) {
 }
 
 async function listOwnedProjectContainers(projectId) {
-  const { stdout } = await runDocker(
-    [
-      'ps',
-      '-a',
-      '--filter',
-      'label=deployforge.managed=true',
-      '--filter',
-      `label=deployforge.project_id=${projectId}`,
-      '--format',
-      '{{.ID}}|{{.Names}}|{{.State}}|{{.Label "deployforge.generation"}}|{{.Label "deployforge.runtime_id"}}|{{.Label "deployforge.hostname"}}',
-    ],
-    10_000,
+  const args = [
+    'ps',
+    '-a',
+    '--filter',
+    'label=deployforge.managed=true',
+    '--filter',
+    `label=deployforge.project_id=${projectId}`,
+  ];
+  if (!IS_DEFAULT_DEV_SCOPE) {
+    args.push('--filter', `label=deployforge.scope=${RUNTIME_SCOPE}`);
+  }
+  args.push(
+    '--format',
+    '{{.ID}}|{{.Names}}|{{.State}}|{{.Label "deployforge.generation"}}|{{.Label "deployforge.runtime_id"}}|{{.Label "deployforge.hostname"}}|{{.Label "deployforge.scope"}}',
   );
+  const { stdout } = await runDocker(args, 10_000);
 
   return stdout
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean)
     .map((line) => {
-      const [id, name, state, generation, runtimeId, hostname] = line.split('|');
+      const [id, name, state, generation, runtimeId, hostname, scope] = line.split('|');
       return {
         id,
         name,
@@ -230,8 +257,14 @@ async function listOwnedProjectContainers(projectId) {
         generation: Number.parseInt(generation || '0', 10) || 0,
         runtimeId: runtimeId || null,
         hostname: hostname || null,
+        scope: scope || '',
       };
-    });
+    })
+    .filter((entry) =>
+      IS_DEFAULT_DEV_SCOPE
+        ? !entry.scope || entry.scope === 'dev'
+        : entry.scope === RUNTIME_SCOPE,
+    );
 }
 
 function resolveOwnedContainerName(projectId, generation, requestedContainerName) {
@@ -241,8 +274,8 @@ function resolveOwnedContainerName(projectId, generation, requestedContainerName
   }
   const trimmed = requestedContainerName.trim();
   if (
-    trimmed.startsWith(`df-app-${projectShortId(projectId)}-g`) &&
-    /^df-app-[a-f0-9]{12}-g\d+$/.test(trimmed)
+    trimmed.startsWith(containerPrefixForProject(projectId)) &&
+    containerNameRegexForScope().test(trimmed)
   ) {
     return trimmed;
   }
@@ -376,6 +409,8 @@ async function handleStartRuntime(body) {
       '--label',
       'deployforge.managed=true',
       '--label',
+      `deployforge.scope=${RUNTIME_SCOPE}`,
+      '--label',
       'deployforge.target=LOCAL',
       '--label',
       `deployforge.project_id=${projectId}`,
@@ -436,12 +471,7 @@ async function handleProbeDirect(body) {
   const timeoutMs = Math.min(45_000, Math.max(2000, Number(body.timeoutMs || 20_000)));
   const requiredConsecutive = Math.min(5, Math.max(1, Number(body.consecutiveSuccesses || 2)));
   const expectedName = containerNameForGeneration(projectId, generation);
-  const customContainer =
-    typeof body.containerName === 'string' &&
-    /^df-app-[a-f0-9]{12}-g\d+$/.test(body.containerName.trim()) &&
-    body.containerName.trim().startsWith(`df-app-${projectShortId(projectId)}-g`)
-      ? body.containerName.trim()
-      : expectedName;
+  const customContainer = resolveOwnedContainerName(projectId, generation, body.containerName);
 
   if (!VALID_UUID_RE.test(projectId) || !Number.isInteger(generation) || generation < 1) {
     throw Object.assign(new Error('Invalid projectId or generation.'), { statusCode: 400 });
@@ -965,12 +995,7 @@ async function handleGetStats(body) {
   if (!VALID_UUID_RE.test(projectId) || !Number.isInteger(generation) || generation < 1) {
     throw Object.assign(new Error('Invalid projectId or generation.'), { statusCode: 400 });
   }
-  const containerName =
-    typeof body.containerName === 'string' &&
-    body.containerName.trim().startsWith(`df-app-${projectShortId(projectId)}-g`) &&
-    /^df-app-[a-f0-9]{12}-g\d+$/.test(body.containerName.trim())
-      ? body.containerName.trim()
-      : containerNameForGeneration(projectId, generation);
+  const containerName = resolveOwnedContainerName(projectId, generation, body.containerName);
 
   try {
     const inspect = await handleInspectRuntime(body);
@@ -1032,12 +1057,7 @@ async function handleGetLogs(body) {
   if (!VALID_UUID_RE.test(projectId) || !Number.isInteger(generation) || generation < 1) {
     throw Object.assign(new Error('Invalid projectId or generation.'), { statusCode: 400 });
   }
-  const containerName =
-    typeof body.containerName === 'string' &&
-    body.containerName.trim().startsWith(`df-app-${projectShortId(projectId)}-g`) &&
-    /^df-app-[a-f0-9]{12}-g\d+$/.test(body.containerName.trim())
-      ? body.containerName.trim()
-      : containerNameForGeneration(projectId, generation);
+  const containerName = resolveOwnedContainerName(projectId, generation, body.containerName);
 
   const args = ['logs', '--timestamps', '--tail', String(tail)];
   if (sinceIso) {
@@ -1062,23 +1082,26 @@ async function handleGetLogs(body) {
 }
 
 async function handleListManaged() {
-  const { stdout } = await runDocker(
-    [
-      'ps',
-      '-a',
-      '--filter',
-      'label=deployforge.managed=true',
-      '--format',
-      '{{.ID}}|{{.Names}}|{{.State}}|{{.Label "deployforge.project_id"}}|{{.Label "deployforge.runtime_id"}}|{{.Label "deployforge.generation"}}|{{.Label "deployforge.hostname"}}',
-    ],
-    10_000,
+  const args = [
+    'ps',
+    '-a',
+    '--filter',
+    'label=deployforge.managed=true',
+  ];
+  if (!IS_DEFAULT_DEV_SCOPE) {
+    args.push('--filter', `label=deployforge.scope=${RUNTIME_SCOPE}`);
+  }
+  args.push(
+    '--format',
+    '{{.ID}}|{{.Names}}|{{.State}}|{{.Label "deployforge.project_id"}}|{{.Label "deployforge.runtime_id"}}|{{.Label "deployforge.generation"}}|{{.Label "deployforge.hostname"}}|{{.Label "deployforge.scope"}}',
   );
+  const { stdout } = await runDocker(args, 10_000);
   const containers = stdout
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean)
     .map((line) => {
-      const [id, name, state, projectId, runtimeId, genStr, hostname] = line.split('|');
+      const [id, name, state, projectId, runtimeId, genStr, hostname, scope] = line.split('|');
       return {
         id,
         name,
@@ -1087,19 +1110,25 @@ async function handleListManaged() {
         runtimeId: runtimeId || null,
         generation: Number.parseInt(genStr || '0', 10) || 0,
         hostname: hostname || null,
+        scope: scope || '',
       };
-    });
+    })
+    .filter((entry) =>
+      IS_DEFAULT_DEV_SCOPE
+        ? !entry.scope || entry.scope === 'dev'
+        : entry.scope === RUNTIME_SCOPE,
+    );
 
   let routeFiles = [];
   try {
     routeFiles = fs
       .readdirSync(ROUTES_DIR)
-      .filter((f) => f.startsWith('df-route-') && f.endsWith('.conf'));
+      .filter((f) => f.startsWith(ROUTE_FILE_PREFIX) && f.endsWith('.conf'));
   } catch {
     routeFiles = [];
   }
 
-  return { containers, routeFiles };
+  return { containers, routeFiles, scope: RUNTIME_SCOPE };
 }
 
 const server = http.createServer(async (req, res) => {

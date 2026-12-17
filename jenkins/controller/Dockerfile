@@ -5,6 +5,7 @@ COPY jenkins/controller/plugins.txt /usr/share/jenkins/ref/plugins.txt
 RUN jenkins-plugin-cli --plugin-file /usr/share/jenkins/ref/plugins.txt
 
 COPY jenkins/controller/pipelines/application-build.groovy /usr/share/jenkins/ref/pipelines/application-build.groovy
+COPY jenkins/controller/pipelines/platform-release.groovy /usr/share/jenkins/ref/pipelines/platform-release.groovy
 COPY jenkins/controller/jenkins.yaml /usr/share/jenkins/ref/casc_configs/jenkins.yaml
 
 RUN chown -R jenkins:jenkins /usr/share/jenkins/ref/pipelines /usr/share/jenkins/ref/casc_configs

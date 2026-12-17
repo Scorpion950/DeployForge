@@ -2,12 +2,19 @@
 
 DeployForge executes customer application builds inside a reproducible local CI/CD and isolated container-build pipeline while keeping **PostgreSQL authoritative** for every deployment run, stage transition, redacted log line, immutable OCI artifact, and vulnerability scan result.
 
-## Two-Pipeline Separation
+## Pipeline Separation
 
 | Pipeline | Scope | Definition Location | Execution Model |
 | --- | --- | --- | --- |
-| **Pipeline A (Platform CI/CD)** | Builds and deploys DeployForge platform services | Repository root [Jenkinsfile](../Jenkinsfile) | Preserved untouched for platform automation |
-| **Pipeline B (Application Builds)** | Builds submitted DeployForge user applications (`DeployForge-Application-Build`) | Trusted platform Groovy template [jenkins/controller/pipelines/application-build.groovy](../jenkins/controller/pipelines/application-build.groovy) provisioned by JCasC | Parameterized by validated control-plane/worker metadata; **never executes a `Jenkinsfile` from a customer repository** |
+| **Platform Release (`DeployForge-Platform-Release`)** | Verifies, builds, scans, publishes immutable first-party digests, and promotes DeployForge to isolated local staging | [jenkins/controller/pipelines/platform-release.groovy](../jenkins/controller/pipelines/platform-release.groovy) provisioned by JCasC | Runs on dedicated `deployforge-platform-agent` (zero Docker socket); defaults to manual verification only (`DF_PUBLISH_IMAGES=false`, `DF_DEPLOY_STAGING=false`), requires explicit `df_admin` approvals, and calls [staging-deployer/server.mjs](../staging-deployer/server.mjs) for isolated staging (`9081`/`9083`) |
+| **Application Builds (`DeployForge-Application-Build`)** | Builds submitted user application revisions (`REACT_VITE`, `NODE_SERVICE`, `DOCKERFILE`) | Trusted template [jenkins/controller/pipelines/application-build.groovy](../jenkins/controller/pipelines/application-build.groovy) provisioned by JCasC | Runs on `deployforge-build-agent`; parameterized by validated PostgreSQL/worker snapshots; **never executes a customer `Jenkinsfile`** |
+| **Legacy Demo Fixture** | Standalone demo compose stack | Root [Jenkinsfile](../Jenkinsfile) | Kept separate and untouched |
+
+### Loading JCasC Updates Into an Existing Jenkins Volume
+`deployforge_dev_jenkins_home` preserves past build history across controller image upgrades. To load updated JCasC job/node definitions (`DeployForge-Platform-Release` and `deployforge-platform-agent`) without wiping `deployforge_dev_jenkins_home`:
+1. Ensure `.local-secrets/jenkins/platform_agent_password` and `.local-secrets/jenkins/staging_deployer_token` exist via `powershell -ExecutionPolicy Bypass -File scripts/setup/dev.ps1` (idempotent; preserves existing `.env.dev` and passwords).
+2. Rebuild/recreate the `jenkins` service (`docker compose --env-file .env.dev -f compose.dev.yaml up -d --build --no-deps jenkins`).
+3. Either let JCasC reload on controller boot or trigger **Manage Jenkins -> Configuration as Code -> Reload existing configuration** (`http://localhost:8082`). Start the opt-in platform agent profile only when releasing DeployForge (`--profile platform-release`) alongside `scripts/release/start-staging-deployer.ps1`.
 
 ## Local Jenkins Infrastructure
 
@@ -16,10 +23,10 @@ DeployForge executes customer application builds inside a reproducible local CI/
   - Configured via JCasC ([jenkins/controller/jenkins.yaml](../jenkins/controller/jenkins.yaml)) with **`numExecutors: 0`** on the built-in controller node so builds never run inside the controller.
   - Binds exclusively to `127.0.0.1:8082` on the host.
   - Persistent state stored in named volume `deployforge_dev_jenkins_home` (preserved across restarts and rebuilds).
-- **Dedicated Build Agent (`jenkins-agent`)**:
-  - Connects to the controller over internal WebSocket JNLP using restricted agent-connection credentials (`agent_connector`).
-  - Contains `buildctl` (`moby/buildkit:v0.21.0-rootless`) and `trivy` (`aquasec/trivy:0.60.0`) binaries for talking to the isolated BuildKit daemon and running Trivy image scans.
-  - Receives staged source contexts read-only via `deployforge_dev_build_staging:/staging:ro` inside Jenkins builds.
+- **Local Private Registry & Quarantine**:
+  - Platform releases build and scan inside `df-platform-quarantine/*` before explicit `df_admin` approval promotes matching `linux/amd64` digests via `skopeo copy` to `df-platform-release/*` and issues a sanitized `release-manifest.json`.
+  - Application builds push to `registry:5000/df-<projectId>`.
+- **Dedicated Bounded Agents**: `deployforge-build-agent` (`deployforge-builder`) handles customer app builds; `deployforge-platform-agent` (`deployforge-platform-release`, opt-in profile `platform-release`) handles platform CI with Node 24, pnpm 12.18, `buildctl`, `trivy`, and `skopeo` — neither agent mounts `/var/run/docker.sock`.
 - **Credential Hygiene**:
   - `.local-secrets/jenkins/admin_password`: local Jenkins administrator login (`df_admin`)
   - `.local-secrets/jenkins/service_password`: restricted service user (`deployforge_svc`) used exclusively by `apps/worker` and `apps/api` to trigger/poll/cancel `DeployForge-Application-Build`

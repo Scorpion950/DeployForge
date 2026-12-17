@@ -1,0 +1,265 @@
+name: deployforge-platform-staging
+
+x-logging: &staging-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    logging: *staging-logging
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-deployforge_staging}
+      POSTGRES_USER: ${POSTGRES_USER:-deployforge_staging}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env.staging}
+    volumes:
+      - deployforge_staging_pgdata:/var/lib/postgresql/data
+    networks:
+      - staging_platform_net
+    expose:
+      - "5432"
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    logging: *staging-logging
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - deployforge_staging_redisdata:/data
+    networks:
+      - staging_platform_net
+    expose:
+      - "6379"
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  migrate:
+    image: ${DF_IMAGE_MIGRATE:-deployforge-staging/migrate:local}
+    restart: "no"
+    logging: *staging-logging
+    env_file:
+      - path: .env.staging
+        required: false
+    networks:
+      - staging_platform_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  smoke-runner:
+    image: ${DF_IMAGE_SMOKE_RUNNER:-deployforge-staging/smoke-runner:local}
+    restart: unless-stopped
+    logging: *staging-logging
+    environment:
+      SMOKE_RUNNER_PORT: 4010
+      SMOKE_SCOPE: staging
+      SMOKE_REGISTRY_PULL_HOST: ${SMOKE_REGISTRY_PULL_HOST:-127.0.0.1:5050}
+      SMOKE_DOCKER_NETWORK: deployforge-platform-staging_staging_smoke_net
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - staging_platform_net
+      - staging_smoke_net
+    expose:
+      - "4010"
+    mem_limit: 128m
+    cpus: 0.5
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4010/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+
+  runtime-runner:
+    image: ${DF_IMAGE_RUNTIME_RUNNER:-deployforge-staging/runtime-runner:local}
+    restart: unless-stopped
+    logging: *staging-logging
+    environment:
+      RUNTIME_RUNNER_PORT: 4020
+      RUNTIME_SCOPE: staging
+      RUNTIME_REGISTRY_PULL_HOST: ${SMOKE_REGISTRY_PULL_HOST:-127.0.0.1:5050}
+      RUNTIME_ROUTES_DIR: /etc/app-routes
+      APP_GATEWAY_CONTAINER: deployforge-platform-staging-app-gateway-1
+      RUNTIME_RUNNER_CONTAINER: deployforge-platform-staging-runtime-runner-1
+      APP_GATEWAY_HOST: app-gateway
+      APP_GATEWAY_INTERNAL_PORT: 80
+      RUNTIME_RUNNER_TOKEN_FILE: /run/secrets/runtime/runner_token
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - deployforge_staging_app_routes:/etc/app-routes:rw
+      - ./.local-secrets/staging/runtime/runner_token:/run/secrets/runtime/runner_token:ro
+    networks:
+      - staging_platform_net
+      - staging_app_gateway_net
+    expose:
+      - "4020"
+    mem_limit: 192m
+    cpus: 0.5
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4020/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+
+  api:
+    image: ${DF_IMAGE_API:-deployforge-staging/api:local}
+    restart: unless-stopped
+    logging: *staging-logging
+    env_file:
+      - path: .env.staging
+        required: false
+    environment:
+      INFRA_AWS_ENABLED: "false"
+      AWS_RUNTIME_ENABLED: "false"
+      CLOUDWATCH_METRICS_ENABLED: "false"
+      CLOUDWATCH_LOGS_ENABLED: "false"
+      GITHUB_WEBHOOK_SECRET: ""
+    networks:
+      - staging_platform_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    expose:
+      - "3001"
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/api/v1/health/ready').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+  worker:
+    image: ${DF_IMAGE_WORKER:-deployforge-staging/worker:local}
+    restart: unless-stopped
+    logging: *staging-logging
+    env_file:
+      - path: .env.staging
+        required: false
+    environment:
+      INFRA_AWS_ENABLED: "false"
+      AWS_RUNTIME_ENABLED: "false"
+      CLOUDWATCH_METRICS_ENABLED: "false"
+      CLOUDWATCH_LOGS_ENABLED: "false"
+      GITHUB_WEBHOOK_SECRET: ""
+      SMOKE_RUNNER_URL: http://smoke-runner:4010
+      RUNTIME_RUNNER_URL: http://runtime-runner:4020
+      RUNTIME_RUNNER_TOKEN_FILE: /run/secrets/runtime/runner_token
+      APP_GATEWAY_PORT: ${STAGING_APP_GATEWAY_PORT:-9083}
+    volumes:
+      - ./.local-secrets/staging/runtime/runner_token:/run/secrets/runtime/runner_token:ro
+      - deployforge_staging_staging:/var/deployforge-staging:rw
+    networks:
+      - staging_platform_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      smoke-runner:
+        condition: service_healthy
+      runtime-runner:
+        condition: service_healthy
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD", "node", "-e", "const fs=require('fs');const t=Number(fs.readFileSync('/tmp/worker-healthy','utf8'));process.exit(Number.isFinite(t)&&(Date.now()-t)<45000?0:1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  web:
+    image: ${DF_IMAGE_WEB:-deployforge-staging/web:local}
+    restart: unless-stopped
+    logging: *staging-logging
+    networks:
+      - staging_platform_net
+    expose:
+      - "80"
+    mem_limit: 64m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+
+  gateway:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    logging: *staging-logging
+    ports:
+      - "127.0.0.1:${STAGING_GATEWAY_PORT:-9081}:80"
+    volumes:
+      - ./nginx/staging.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      - staging_platform_net
+    depends_on:
+      api:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+    mem_limit: 64m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/api/v1/health/live >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+
+  app-gateway:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    logging: *staging-logging
+    ports:
+      - "127.0.0.1:${STAGING_APP_GATEWAY_PORT:-9083}:80"
+    volumes:
+      - ./nginx/staging-app-gateway.conf:/etc/nginx/conf.d/default.conf:ro
+      - deployforge_staging_app_routes:/etc/nginx/df-routes:ro
+    networks:
+      - staging_app_gateway_net
+    mem_limit: 96m
+    healthcheck:
+      test: ["CMD-SHELL", "nginx -t >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+
+networks:
+  staging_platform_net:
+    driver: bridge
+  staging_smoke_net:
+    driver: bridge
+    internal: true
+  staging_app_gateway_net:
+    driver: bridge
+
+volumes:
+  deployforge_staging_pgdata:
+  deployforge_staging_redisdata:
+  deployforge_staging_staging:
+  deployforge_staging_app_routes:

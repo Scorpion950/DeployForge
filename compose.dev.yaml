@@ -76,6 +76,8 @@ services:
     networks:
       - platform_net
       - build_net
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     mem_limit: 256m
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5000/v2/ >/dev/null || exit 1"]
@@ -119,6 +121,7 @@ services:
     logging: *default-logging
     environment:
       SMOKE_RUNNER_PORT: 4010
+      SMOKE_SCOPE: dev
       SMOKE_REGISTRY_PULL_HOST: ${SMOKE_REGISTRY_PULL_HOST:-127.0.0.1:5050}
       SMOKE_DOCKER_NETWORK: deployforge-platform-dev_smoke_net
     volumes:
@@ -147,6 +150,7 @@ services:
       JENKINS_ADMIN_USER: ${JENKINS_ADMIN_USER:-df_admin}
       JENKINS_SERVICE_USER: ${JENKINS_SERVICE_USER:-deployforge_svc}
       JENKINS_AGENT_AUTH_USER: ${JENKINS_AGENT_AUTH_USER:-agent_connector}
+      JENKINS_PLATFORM_AGENT_AUTH_USER: ${JENKINS_PLATFORM_AGENT_AUTH_USER:-platform_agent_connector}
       JENKINS_AGENT_EXECUTORS: ${JENKINS_AGENT_EXECUTORS:-1}
     ports:
       - "127.0.0.1:8082:8080"
@@ -182,6 +186,8 @@ services:
     networks:
       - platform_net
       - build_net
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       jenkins:
         condition: service_healthy
@@ -334,6 +340,7 @@ services:
     logging: *default-logging
     environment:
       RUNTIME_RUNNER_PORT: 4020
+      RUNTIME_SCOPE: dev
       RUNTIME_REGISTRY_PULL_HOST: ${SMOKE_REGISTRY_PULL_HOST:-127.0.0.1:5050}
       RUNTIME_ROUTES_DIR: /etc/app-routes
       APP_GATEWAY_CONTAINER: deployforge-platform-dev-app-gateway-1
@@ -443,6 +450,43 @@ services:
         condition: service_healthy
     mem_limit: 384m
     cpus: 1.0
+
+  platform-agent:
+    profiles: ["platform-release"]
+    build:
+      context: .
+      dockerfile: jenkins/platform-agent/Dockerfile
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      JENKINS_URL: http://jenkins:8080
+      JENKINS_AGENT_NAME: deployforge-platform-agent
+      JENKINS_AGENT_AUTH_USER: ${JENKINS_PLATFORM_AGENT_AUTH_USER:-platform_agent_connector}
+      JENKINS_AGENT_CONNECT_PASSWORD_FILE: /run/secrets/jenkins/platform_agent_password
+    volumes:
+      - deployforge_dev_trivy_cache:/var/cache/trivy
+      - ./.local-secrets/jenkins/platform_agent_password:/run/secrets/jenkins/platform_agent_password:ro
+      - ./.local-secrets/jenkins/staging_deployer_token:/run/secrets/jenkins/staging_deployer_token:ro
+    networks:
+      - platform_net
+      - build_net
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      jenkins:
+        condition: service_healthy
+      buildkit:
+        condition: service_healthy
+      registry:
+        condition: service_healthy
+    mem_limit: 1536m
+    cpus: 2.0
+    healthcheck:
+      test: ["CMD-SHELL", "grep -qa agent.jar /proc/1/cmdline || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 20s
 
 networks:
   platform_net:

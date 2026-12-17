@@ -14,6 +14,8 @@ jenkins:
           password: "${readFile:/run/secrets/jenkins/service_password}"
         - id: "${JENKINS_AGENT_AUTH_USER:-agent_connector}"
           password: "${readFile:/run/secrets/jenkins/agent_connect_password}"
+        - id: "${JENKINS_PLATFORM_AGENT_AUTH_USER:-platform_agent_connector}"
+          password: "${readFile:/run/secrets/jenkins/platform_agent_password}"
 
   authorizationStrategy:
     globalMatrix:
@@ -34,6 +36,11 @@ jenkins:
             permissions:
               - "Overall/Read"
               - "Agent/Connect"
+        - user:
+            name: "${JENKINS_PLATFORM_AGENT_AUTH_USER:-platform_agent_connector}"
+            permissions:
+              - "Overall/Read"
+              - "Agent/Connect"
 
   crumbIssuer:
     standard:
@@ -46,6 +53,17 @@ jenkins:
         remoteFS: "/home/jenkins/agent"
         numExecutors: ${JENKINS_AGENT_EXECUTORS:-1}
         labelString: "deployforge-builder"
+        mode: EXCLUSIVE
+        retentionStrategy: "always"
+        launcher:
+          inbound:
+            webSocket: true
+    - permanent:
+        name: "deployforge-platform-agent"
+        nodeDescription: "Bounded DeployForge platform release verification, BuildKit, Trivy, and Skopeo agent"
+        remoteFS: "/home/jenkins/agent"
+        numExecutors: 1
+        labelString: "deployforge-platform-release"
         mode: EXCLUSIVE
         retentionStrategy: "always"
         launcher:
@@ -82,6 +100,25 @@ jobs:
         definition {
           cps {
             script(new File('/usr/share/jenkins/ref/pipelines/application-build.groovy').text)
+            sandbox(true)
+          }
+        }
+      }
+  - script: >
+      pipelineJob('DeployForge-Platform-Release') {
+        displayName('DeployForge Platform Release')
+        description('Trusted operator pipeline to verify, build, scan, publish immutable first-party digests, and promote DeployForge itself to isolated local staging.')
+        parameters {
+          stringParam('DF_RELEASE_BRANCH', 'feat/platform-foundation', 'Protected DeployForge platform branch (feat/platform-foundation or main)')
+          stringParam('DF_TARGET_COMMIT_SHA', '', 'Optional pinned 40-char Git commit SHA to enforce')
+          booleanParam('DF_PUBLISH_IMAGES', false, 'Prompt operator approval before promoting scanned quarantine digests to df-platform-release')
+          booleanParam('DF_DEPLOY_STAGING', false, 'Prompt operator approval before deploying verified manifest to isolated local staging')
+          booleanParam('DF_INCLUDE_OPTIONAL_AWS_WORKERS', false, 'Also build and scan optional infra-worker and aws-runtime-worker images')
+          booleanParam('DF_RUN_DB_INTEGRATION', false, 'Run PostgreSQL/Redis integration tests against isolated CI test endpoints')
+        }
+        definition {
+          cps {
+            script(new File('/usr/share/jenkins/ref/pipelines/platform-release.groovy').text)
             sandbox(true)
           }
         }

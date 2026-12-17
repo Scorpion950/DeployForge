@@ -61,8 +61,8 @@ if ((Test-Path $pemPath -PathType Container) -and ((Get-ChildItem -Force $pemPat
 
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
-# Idempotently generate Jenkins and local runtime runner secret files if missing (never overwrite existing ones).
-foreach ($secretName in @('admin_password', 'service_password', 'agent_connect_password')) {
+# Idempotently generate Jenkins, staging, and local runtime runner secret files if missing (never overwrite existing ones).
+foreach ($secretName in @('admin_password', 'service_password', 'agent_connect_password', 'platform_agent_password', 'staging_deployer_token')) {
   $secretFile = Join-Path $jenkinsSecretsDir $secretName
   if (-not (Test-Path $secretFile -PathType Leaf)) {
     [System.IO.File]::WriteAllText($secretFile, (New-RandomHex -ByteLength 20), $utf8NoBom)
@@ -71,6 +71,32 @@ foreach ($secretName in @('admin_password', 'service_password', 'agent_connect_p
 $runnerTokenFile = Join-Path $runtimeSecretsDir 'runner_token'
 if (-not (Test-Path $runnerTokenFile -PathType Leaf)) {
   [System.IO.File]::WriteAllText($runnerTokenFile, (New-RandomHex -ByteLength 32), $utf8NoBom)
+}
+
+$stagingRuntimeSecretsDir = Join-Path $localSecretsDir 'staging\runtime'
+if (-not (Test-Path $stagingRuntimeSecretsDir)) {
+  New-Item -ItemType Directory -Force -Path $stagingRuntimeSecretsDir | Out-Null
+}
+$stagingRunnerTokenFile = Join-Path $stagingRuntimeSecretsDir 'runner_token'
+if (-not (Test-Path $stagingRunnerTokenFile -PathType Leaf)) {
+  [System.IO.File]::WriteAllText($stagingRunnerTokenFile, (New-RandomHex -ByteLength 32), $utf8NoBom)
+}
+
+$envStagingExamplePath = Join-Path $repoRoot '.env.staging.example'
+$envStagingPath = Join-Path $repoRoot '.env.staging'
+if ((Test-Path $envStagingExamplePath -PathType Leaf) -and -not (Test-Path $envStagingPath -PathType Leaf)) {
+  $stgPgPass = New-RandomHex -ByteLength 20
+  $stgSessionSecret = New-RandomHex -ByteLength 32
+  $stgEncKey = New-RandomHex -ByteLength 32
+  $stgLines = [System.IO.File]::ReadAllLines($envStagingExamplePath, $utf8NoBom)
+  $updatedStgLines = foreach ($line in $stgLines) {
+    if ($line -match '^POSTGRES_PASSWORD=') { "POSTGRES_PASSWORD=$stgPgPass" }
+    elseif ($line -match '^DATABASE_URL=') { "DATABASE_URL=postgresql://deployforge_staging:${stgPgPass}@postgres:5432/deployforge_staging?schema=public" }
+    elseif ($line -match '^SESSION_SECRET=') { "SESSION_SECRET=$stgSessionSecret" }
+    elseif ($line -match '^APP_ENCRYPTION_KEY=') { "APP_ENCRYPTION_KEY=$stgEncKey" }
+    else { $line }
+  }
+  [System.IO.File]::WriteAllText($envStagingPath, (($updatedStgLines -join "`n") + "`n"), $utf8NoBom)
 }
 
 if (-not (Test-Path $envDevPath)) {

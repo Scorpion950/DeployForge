@@ -4,3 +4,4 @@ workflow-aggregator
 ws-cleanup
 timestamper
 matrix-auth
+git

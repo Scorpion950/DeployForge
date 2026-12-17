@@ -8,6 +8,10 @@ const execFileAsync = promisify(execFile);
 const PORT = Number(process.env.SMOKE_RUNNER_PORT || 4010);
 const REGISTRY_PULL_HOST = (process.env.SMOKE_REGISTRY_PULL_HOST || '127.0.0.1:5050').trim();
 const SMOKE_NETWORK = (process.env.SMOKE_DOCKER_NETWORK || 'deployforge-platform-dev_smoke_net').trim();
+const SMOKE_SCOPE = (process.env.SMOKE_SCOPE || 'dev').trim().toLowerCase();
+if (!/^[a-z0-9-]{1,16}$/.test(SMOKE_SCOPE)) {
+  throw new Error('SMOKE_SCOPE must match /^[a-z0-9-]{1,16}$/.');
+}
 
 const VALID_REPO_RE = /^df-[0-9a-f-]{8,64}$/;
 const VALID_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
@@ -64,7 +68,9 @@ async function handleSmokeRequest(body) {
   }
 
   const imageRef = `${REGISTRY_PULL_HOST}/${imageRepository}@${imageDigest}`;
-  const containerName = `df-smoke-${crypto.randomUUID().slice(0, 12)}`;
+  const containerName = SMOKE_SCOPE === 'dev'
+    ? `df-smoke-${crypto.randomUUID().slice(0, 12)}`
+    : `df-${SMOKE_SCOPE}-smoke-${crypto.randomUUID().slice(0, 12)}`;
   const startedAt = Date.now();
 
   await runDocker(['pull', imageRef], 60000);
@@ -95,6 +101,8 @@ async function handleSmokeRequest(body) {
         '--pids-limit=128',
         '--label',
         'deployforge.smoke=true',
+        '--label',
+        `deployforge.scope=${SMOKE_SCOPE}`,
         imageRef,
       ],
       20000,
