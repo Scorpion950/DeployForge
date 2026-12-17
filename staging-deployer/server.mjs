@@ -108,6 +108,24 @@ async function backupStagingDatabase(env) {
     return { skipped: true, reason: 'Fresh staging postgres database not started yet.' };
   }
 
+  let pgReady = false;
+  for (let i = 0; i < 20; i += 1) {
+    try {
+      await composeCmd(
+        ['exec', '-T', 'postgres', 'sh', '-c', 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"'],
+        env,
+        10_000,
+      );
+      pgReady = true;
+      break;
+    } catch {
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  }
+  if (!pgReady) {
+    throw new Error('Staging postgres did not become ready before pre-migration backup.');
+  }
+
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const tmpInside = `/tmp/df-staging-${stamp}.dump`;
   const hostOut = path.join(BACKUP_DIR, `deployforge_staging-${stamp}.dump`);
@@ -373,7 +391,7 @@ export async function promoteStagingManifest(rawManifest, opts = {}) {
     let backupInfo = null;
 
     try {
-      await runner.composeCmd(['up', '-d', 'postgres', 'redis'], env, 90_000);
+      await runner.composeCmd(['up', '-d', '--wait', 'postgres', 'redis'], env, 90_000);
       backupInfo = await runner.backupStagingDatabase(env);
 
       // Run schema compatibility & pending migrations once using the release's exact migrate digest
