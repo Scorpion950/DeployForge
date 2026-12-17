@@ -6,12 +6,20 @@ import {
   OnModuleInit,
 } from '@nestjs/common';
 import {
+  AwsRuntimeOperationJobPayloadSchema,
   DeploymentJobPayloadSchema,
-  type DeploymentJobPayload,
+  GitHubPushIntentJobPayloadSchema,
+  InfraOperationJobPayloadSchema,
+  RuntimeOperationJobPayloadSchema,
+  type BullMQOrchestrationJobPayload,
 } from '@deployforge/contracts';
 import {
+  AutomationTriggerStatus,
   DeploymentOutboxStatus,
   DeploymentRunStatus,
+  DeployTarget,
+  InfraOperationStatus,
+  RuntimeOperationStatus,
   type DeploymentOutbox,
 } from '@deployforge/database';
 import { PrismaService } from '../prisma/prisma.service';
@@ -72,6 +80,57 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
     return this.publishEntry(entry);
   }
 
+  async publishOperationNow(runtimeOperationId: string): Promise<boolean> {
+    if (this.destroyed) {
+      return false;
+    }
+    const entry = await this.prisma.deploymentOutbox.findFirst({
+      where: {
+        runtimeOperationId,
+        status: DeploymentOutboxStatus.PENDING,
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (!entry) {
+      return true;
+    }
+    return this.publishEntry(entry);
+  }
+
+  async publishWebhookIntentNow(webhookIntentId: string): Promise<boolean> {
+    if (this.destroyed) {
+      return false;
+    }
+    const entry = await this.prisma.deploymentOutbox.findFirst({
+      where: {
+        webhookIntentId,
+        status: DeploymentOutboxStatus.PENDING,
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (!entry) {
+      return true;
+    }
+    return this.publishEntry(entry);
+  }
+
+  async publishInfraOperationNow(infraOperationId: string): Promise<boolean> {
+    if (this.destroyed) {
+      return false;
+    }
+    const entry = await this.prisma.deploymentOutbox.findFirst({
+      where: {
+        infraOperationId,
+        status: DeploymentOutboxStatus.PENDING,
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (!entry) {
+      return true;
+    }
+    return this.publishEntry(entry);
+  }
+
   async relayPendingBatch(limit = 20): Promise<number> {
     if (this.destroyed || this.isRelaying) {
       return 0;
@@ -108,6 +167,15 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
         deploymentRun: {
           select: { id: true, status: true },
         },
+        runtimeOperation: {
+          select: { id: true, status: true, target: true },
+        },
+        infraOperation: {
+          select: { id: true, status: true },
+        },
+        webhookIntent: {
+          select: { id: true, status: true },
+        },
       },
     });
 
@@ -115,41 +183,175 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
       return true;
     }
 
-    // If the run was already cancelled or finished before dispatch, retire the outbox entry.
-    if (latest.deploymentRun.status !== DeploymentRunStatus.QUEUED) {
+    let payload: BullMQOrchestrationJobPayload;
+
+    if (latest.runtimeOperationId && latest.runtimeOperation) {
+      if (latest.runtimeOperation.status !== RuntimeOperationStatus.QUEUED) {
+        await this.prisma.deploymentOutbox.updateMany({
+          where: { id: latest.id, status: DeploymentOutboxStatus.PENDING },
+          data: {
+            status: DeploymentOutboxStatus.PUBLISHED,
+            publishedAt: new Date(),
+            lastError: null,
+          },
+        });
+        return true;
+      }
+
+      if (latest.runtimeOperation.target === DeployTarget.AWS) {
+        const parsedAwsOp = AwsRuntimeOperationJobPayloadSchema.safeParse(latest.payload);
+        if (!parsedAwsOp.success) {
+          this.logger.error(
+            `Invalid AWS runtime outbox payload for operation ${latest.runtimeOperationId}`,
+          );
+          await this.prisma.deploymentOutbox.updateMany({
+            where: { id: latest.id, status: DeploymentOutboxStatus.PENDING },
+            data: {
+              publishAttempts: { increment: 1 },
+              lastError: 'Invalid AWS runtime outbox job payload.',
+              nextAttemptAt: new Date(Date.now() + 60_000),
+            },
+          });
+          return false;
+        }
+        payload = parsedAwsOp.data;
+      } else {
+        const parsedOp = RuntimeOperationJobPayloadSchema.safeParse(latest.payload);
+        if (!parsedOp.success) {
+          this.logger.error(
+            `Invalid runtime outbox payload for operation ${latest.runtimeOperationId}`,
+          );
+          await this.prisma.deploymentOutbox.updateMany({
+            where: { id: latest.id, status: DeploymentOutboxStatus.PENDING },
+            data: {
+              publishAttempts: { increment: 1 },
+              lastError: 'Invalid runtime outbox job payload.',
+              nextAttemptAt: new Date(Date.now() + 60_000),
+            },
+          });
+          return false;
+        }
+        payload = parsedOp.data;
+      }
+    } else if (latest.infraOperationId && latest.infraOperation) {
+      if (latest.infraOperation.status !== InfraOperationStatus.QUEUED) {
+        await this.prisma.deploymentOutbox.updateMany({
+          where: { id: latest.id, status: DeploymentOutboxStatus.PENDING },
+          data: {
+            status: DeploymentOutboxStatus.PUBLISHED,
+            publishedAt: new Date(),
+            lastError: null,
+          },
+        });
+        return true;
+      }
+
+      const parsedInfraOp = InfraOperationJobPayloadSchema.safeParse(latest.payload);
+      if (!parsedInfraOp.success) {
+        this.logger.error(
+          `Invalid infra outbox payload for operation ${latest.infraOperationId}`,
+        );
+        await this.prisma.deploymentOutbox.updateMany({
+          where: { id: latest.id, status: DeploymentOutboxStatus.PENDING },
+          data: {
+            publishAttempts: { increment: 1 },
+            lastError: 'Invalid infra outbox job payload.',
+            nextAttemptAt: new Date(Date.now() + 60_000),
+          },
+        });
+        return false;
+      }
+      payload = parsedInfraOp.data;
+    } else if (latest.deploymentRunId && latest.deploymentRun) {
+      // If the run was already cancelled or moved past its queued state before dispatch, retire the outbox entry.
+      if (
+        latest.deploymentRun.status !== DeploymentRunStatus.QUEUED &&
+        latest.deploymentRun.status !== DeploymentRunStatus.BUILD_QUEUED
+      ) {
+        await this.prisma.deploymentOutbox.updateMany({
+          where: { id: latest.id, status: DeploymentOutboxStatus.PENDING },
+          data: {
+            status: DeploymentOutboxStatus.PUBLISHED,
+            publishedAt: new Date(),
+            lastError: null,
+          },
+        });
+        return true;
+      }
+
+      const parsedPayload = DeploymentJobPayloadSchema.safeParse(latest.payload);
+      if (!parsedPayload.success) {
+        this.logger.error(`Invalid outbox payload for run ${latest.deploymentRunId}`);
+        await this.prisma.deploymentOutbox.updateMany({
+          where: { id: latest.id, status: DeploymentOutboxStatus.PENDING },
+          data: {
+            publishAttempts: { increment: 1 },
+            lastError: 'Invalid outbox job payload.',
+            nextAttemptAt: new Date(Date.now() + 60_000),
+          },
+        });
+        return false;
+      }
+      payload = parsedPayload.data;
+    } else if (latest.webhookIntentId && latest.webhookIntent) {
+      if (latest.webhookIntent.status !== AutomationTriggerStatus.QUEUED) {
+        await this.prisma.deploymentOutbox.updateMany({
+          where: { id: latest.id, status: DeploymentOutboxStatus.PENDING },
+          data: {
+            status: DeploymentOutboxStatus.PUBLISHED,
+            publishedAt: new Date(),
+            lastError: null,
+          },
+        });
+        return true;
+      }
+
+      const parsedIntent = GitHubPushIntentJobPayloadSchema.safeParse(latest.payload);
+      if (!parsedIntent.success) {
+        this.logger.error(`Invalid webhook intent outbox payload ${latest.webhookIntentId}`);
+        await this.prisma.deploymentOutbox.updateMany({
+          where: { id: latest.id, status: DeploymentOutboxStatus.PENDING },
+          data: {
+            publishAttempts: { increment: 1 },
+            lastError: 'Invalid webhook intent outbox job payload.',
+            nextAttemptAt: new Date(Date.now() + 60_000),
+          },
+        });
+        return false;
+      }
+      payload = parsedIntent.data;
+    } else {
       await this.prisma.deploymentOutbox.updateMany({
         where: { id: latest.id, status: DeploymentOutboxStatus.PENDING },
         data: {
           status: DeploymentOutboxStatus.PUBLISHED,
           publishedAt: new Date(),
-          lastError: null,
+          lastError: 'Orphaned outbox entry retired.',
         },
       });
       return true;
     }
 
-    const parsedPayload = DeploymentJobPayloadSchema.safeParse(latest.payload);
-    if (!parsedPayload.success) {
-      this.logger.error(`Invalid outbox payload for run ${latest.deploymentRunId}`);
-      await this.prisma.deploymentOutbox.updateMany({
-        where: { id: latest.id, status: DeploymentOutboxStatus.PENDING },
-        data: {
-          publishAttempts: { increment: 1 },
-          lastError: 'Invalid outbox job payload.',
-          nextAttemptAt: new Date(Date.now() + 60_000),
-        },
-      });
-      return false;
-    }
-
-    const payload: DeploymentJobPayload = parsedPayload.data;
-
     try {
-      await this.queueService.enqueueDeploymentValidation({
-        jobId: latest.jobId,
-        jobName: latest.jobName,
-        payload,
-      });
+      if (payload && 'kind' in payload && payload.kind === 'INFRA_OPERATION') {
+        await this.queueService.enqueueInfraOperation({
+          jobId: latest.jobId,
+          jobName: latest.jobName,
+          payload,
+        });
+      } else if (payload && 'kind' in payload && payload.kind === 'AWS_RUNTIME_OPERATION') {
+        await this.queueService.enqueueAwsRuntimeOperation({
+          jobId: latest.jobId,
+          jobName: latest.jobName,
+          payload,
+        });
+      } else {
+        await this.queueService.enqueueDeploymentValidation({
+          jobId: latest.jobId,
+          jobName: latest.jobName,
+          payload,
+        });
+      }
 
       await this.prisma.deploymentOutbox.updateMany({
         where: { id: latest.id, status: DeploymentOutboxStatus.PENDING },

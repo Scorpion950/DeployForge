@@ -1,0 +1,88 @@
+jenkins:
+  systemMessage: "DeployForge Local Build Controller (Pipeline B isolated execution)"
+  numExecutors: 0
+  mode: EXCLUSIVE
+  scmCheckoutRetryCount: 2
+
+  securityRealm:
+    local:
+      allowsSignup: false
+      users:
+        - id: "${JENKINS_ADMIN_USER:-df_admin}"
+          password: "${readFile:/run/secrets/jenkins/admin_password}"
+        - id: "${JENKINS_SERVICE_USER:-deployforge_svc}"
+          password: "${readFile:/run/secrets/jenkins/service_password}"
+        - id: "${JENKINS_AGENT_AUTH_USER:-agent_connector}"
+          password: "${readFile:/run/secrets/jenkins/agent_connect_password}"
+
+  authorizationStrategy:
+    globalMatrix:
+      entries:
+        - user:
+            name: "${JENKINS_ADMIN_USER:-df_admin}"
+            permissions:
+              - "Overall/Administer"
+        - user:
+            name: "${JENKINS_SERVICE_USER:-deployforge_svc}"
+            permissions:
+              - "Overall/Read"
+              - "Job/Read"
+              - "Job/Build"
+              - "Job/Cancel"
+        - user:
+            name: "${JENKINS_AGENT_AUTH_USER:-agent_connector}"
+            permissions:
+              - "Overall/Read"
+              - "Agent/Connect"
+
+  crumbIssuer:
+    standard:
+      excludeClientIPFromCrumb: true
+
+  nodes:
+    - permanent:
+        name: "deployforge-build-agent"
+        nodeDescription: "Isolated BuildKit and Trivy build agent"
+        remoteFS: "/home/jenkins/agent"
+        numExecutors: ${JENKINS_AGENT_EXECUTORS:-1}
+        labelString: "deployforge-builder"
+        mode: EXCLUSIVE
+        retentionStrategy: "always"
+        launcher:
+          inbound:
+            webSocket: true
+
+security:
+  scriptApproval:
+    forceSandbox: true
+
+unclassified:
+  location:
+    url: "http://localhost:8082/"
+    adminAddress: "noreply@deployforge.local"
+
+jobs:
+  - script: >
+      pipelineJob('DeployForge-Application-Build') {
+        displayName('DeployForge Application Build')
+        description('Platform-controlled Pipeline B for building authorized DeployForge application revisions.')
+        parameters {
+          stringParam('DF_BUILD_ID', '', 'Staged isolated build context UUID')
+          stringParam('DF_RUN_ID', '', 'DeployForge DeploymentRun UUID')
+          stringParam('DF_PROJECT_ID', '', 'DeployForge Project UUID')
+          stringParam('DF_CORRELATION_ID', '', 'Structured log correlation UUID')
+          stringParam('DF_ATTEMPT', '1', 'Build attempt number')
+          stringParam('DF_FRAMEWORK', 'NODE_SERVICE', 'Validated framework type')
+          stringParam('DF_IMAGE_REPO', '', 'Target registry repository')
+          stringParam('DF_IMAGE_TAG', '', 'Target immutable build tag')
+          stringParam('DF_BUILD_TIMEOUT_SEC', '600', 'Build stage timeout in seconds')
+          stringParam('DF_SCAN_TIMEOUT_SEC', '180', 'Trivy scan timeout in seconds')
+          stringParam('DF_MAX_IMAGE_BYTES', '1073741824', 'Max allowed image size in bytes')
+        }
+        definition {
+          cps {
+            script(new File('/usr/share/jenkins/ref/pipelines/application-build.groovy').text)
+            sandbox(true)
+          }
+        }
+      }

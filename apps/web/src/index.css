@@ -5,17 +5,359 @@
 @tailwind utilities;
 
 @layer base {
-  html,
+  html {
+    background-color: var(--df-bg);
+    color: var(--df-text);
+    font-family: var(--df-font-sans);
+    color-scheme: dark;
+    scroll-behavior: smooth;
+  }
+
   body {
     background-color: var(--df-bg);
     color: var(--df-text);
     font-family: var(--df-font-sans);
     -webkit-font-smoothing: antialiased;
-    min-height: 100%;
+    -moz-osx-font-smoothing: grayscale;
+    min-height: 100vh;
+    min-height: 100dvh;
+    overflow-x: clip;
+  }
+
+  ::selection {
+    background-color: rgba(255, 100, 31, 0.28);
+    color: var(--df-text);
   }
 
   :focus-visible {
     outline: 2px solid var(--df-focus-ring);
     outline-offset: 2px;
+  }
+}
+
+.df-perspective-grid {
+  background-image:
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.025) 1px, transparent 1px),
+    linear-gradient(to right, rgba(255, 255, 255, 0.025) 1px, transparent 1px);
+  background-size: 56px 56px;
+}
+
+.df-hero-planes {
+  background:
+    radial-gradient(ellipse 75% 48% at 50% 0%, rgba(66, 133, 255, 0.16), transparent 72%),
+    linear-gradient(126deg, rgba(66, 133, 255, 0.09) 0%, transparent 32%),
+    linear-gradient(234deg, rgba(99, 102, 241, 0.09) 0%, transparent 32%);
+}
+
+/* Interactive button & link tactile feedback */
+.df-pressable {
+  transition:
+    transform var(--df-dur-press) var(--df-ease-out),
+    background-color var(--df-dur-hover) ease,
+    border-color var(--df-dur-hover) ease,
+    color var(--df-dur-hover) ease,
+    opacity var(--df-dur-hover) ease;
+}
+
+.df-tab-indicator {
+  transition: transform var(--df-dur-tab) var(--df-ease-out);
+}
+
+.df-transform-200 {
+  transition: transform 200ms var(--df-ease-out);
+}
+
+.df-transform-300 {
+  transition: transform 300ms var(--df-ease-out);
+}
+
+.df-stage-node {
+  transition:
+    border-color 200ms var(--df-ease-out),
+    background-color 200ms var(--df-ease-out),
+    color 200ms var(--df-ease-out),
+    box-shadow 200ms var(--df-ease-out);
+}
+
+.df-pressable:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .df-hover-card {
+    transition:
+      border-color var(--df-dur-hover) ease,
+      background-color var(--df-dur-hover) ease;
+  }
+
+  .df-hover-card:hover {
+    border-color: var(--df-border-strong);
+  }
+}
+
+/* Authenticated workspace grid shell */
+.df-workspace-shell {
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+@media (min-width: 1024px) {
+  .df-workspace-shell {
+    display: grid;
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
+    grid-template-columns: var(--df-sidebar-expanded) minmax(0, 1fr);
+    transition: grid-template-columns var(--df-dur-drawer) var(--df-ease-out);
+  }
+
+  .df-workspace-shell[data-collapsed='true'] {
+    grid-template-columns: var(--df-sidebar-collapsed) minmax(0, 1fr);
+  }
+}
+
+/* Sidebar label crossfade & clip */
+.df-sidebar-label {
+  display: inline-block;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  opacity: 1;
+  transform: translateX(0);
+  transition:
+    opacity 160ms var(--df-ease-out) 85ms,
+    transform 170ms var(--df-ease-out) 75ms;
+}
+
+.df-workspace-shell[data-collapsed='true'] .df-sidebar-label {
+  opacity: 0;
+  transform: translateX(-6px);
+  pointer-events: none;
+  transition:
+    opacity 105ms var(--df-ease-out) 0ms,
+    transform 125ms var(--df-ease-out) 0ms;
+}
+
+/* Mobile drawer transitions */
+.df-drawer-backdrop {
+  opacity: 0;
+  transition: opacity 210ms var(--df-ease-out);
+}
+
+.df-drawer-backdrop[data-state='open'] {
+  opacity: 1;
+}
+
+.df-drawer-panel {
+  transform: translateX(-100%);
+  transition: transform var(--df-dur-drawer) var(--df-ease-drawer);
+}
+
+.df-drawer-panel[data-state='open'] {
+  transform: translateX(0);
+}
+
+/* Modal dialog transitions */
+.df-dialog-backdrop {
+  opacity: 0;
+  transition: opacity 180ms var(--df-ease-out);
+}
+
+.df-dialog-backdrop[data-state='open'] {
+  opacity: 1;
+}
+
+.df-dialog-surface {
+  opacity: 0;
+  transform: scale(0.96) translateY(6px);
+  transition:
+    opacity 200ms var(--df-ease-out),
+    transform 210ms var(--df-ease-out);
+}
+
+.df-dialog-surface[data-state='open'] {
+  opacity: 1;
+  transform: scale(1) translateY(0);
+}
+
+/* Floating menus & popovers */
+.df-popover-surface {
+  opacity: 0;
+  transform: scale(0.95) translateY(-4px);
+  transition:
+    opacity var(--df-dur-menu) var(--df-ease-out),
+    transform var(--df-dur-menu) var(--df-ease-out);
+}
+
+.df-popover-surface[data-placement='top'] {
+  transform: scale(0.95) translateY(4px);
+}
+
+.df-popover-surface[data-state='open'] {
+  opacity: 1;
+  transform: scale(1) translateY(0);
+}
+
+/* Tooltips */
+.df-tooltip-surface {
+  opacity: 0;
+  transform: scale(0.97) translateX(-3px);
+  transition:
+    opacity 125ms var(--df-ease-out),
+    transform 125ms var(--df-ease-out);
+}
+
+.df-tooltip-surface[data-state='open'] {
+  opacity: 1;
+  transform: scale(1) translateX(0);
+}
+
+.df-tooltip-surface[data-instant='true'] {
+  transition-duration: 0ms;
+}
+
+/* Toasts */
+.df-toast-item {
+  opacity: 0;
+  transform: translateY(10px) scale(0.98);
+  transition:
+    opacity 180ms var(--df-ease-out),
+    transform 200ms var(--df-ease-out);
+}
+
+.df-toast-item[data-state='open'] {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+/* Smooth accordion disclosure */
+.df-accordion-panel {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 210ms var(--df-ease-out),
+    opacity 170ms var(--df-ease-out);
+}
+
+.df-accordion-panel[data-open='true'] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.df-accordion-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* Short view / tab reveal */
+@keyframes dfTabReveal {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.df-tab-panel-enter {
+  animation: dfTabReveal var(--df-dur-page) var(--df-ease-out) both;
+}
+
+/* Marketing hero & scroll reveals */
+@keyframes dfBlurResolve {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+    filter: blur(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+    filter: blur(0);
+  }
+}
+
+@keyframes dfPanelRise {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.df-hero-word {
+  display: inline-block;
+  animation: dfBlurResolve var(--df-dur-hero) var(--df-ease-out) both;
+}
+
+.df-hero-rise {
+  animation: dfPanelRise 500ms var(--df-ease-out) both;
+}
+
+.df-reveal-item {
+  opacity: 0;
+  transform: translateY(14px);
+  transition:
+    opacity 440ms var(--df-ease-out),
+    transform 440ms var(--df-ease-out);
+}
+
+.df-reveal-item[data-revealed='true'] {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .df-pressable,
+  .df-tab-indicator,
+  .df-transform-200,
+  .df-transform-300,
+  .df-stage-node,
+  .df-workspace-shell,
+  .df-sidebar-label,
+  .df-drawer-backdrop,
+  .df-drawer-panel,
+  .df-dialog-backdrop,
+  .df-dialog-surface,
+  .df-popover-surface,
+  .df-tooltip-surface,
+  .df-toast-item,
+  .df-accordion-panel,
+  .df-reveal-item {
+    transition-duration: 90ms !important;
+    transition-delay: 0ms !important;
+    transform: none !important;
+  }
+
+  .df-workspace-shell {
+    transition-property: none !important;
+  }
+
+  .df-sidebar-label {
+    transition-property: opacity !important;
+  }
+
+  .df-hero-word,
+  .df-hero-rise,
+  .df-tab-panel-enter {
+    opacity: 1 !important;
+    transform: none !important;
+    filter: none !important;
+    animation: none !important;
+  }
+
+  .df-reveal-item {
+    opacity: 1 !important;
+    transform: none !important;
   }
 }

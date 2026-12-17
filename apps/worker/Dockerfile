@@ -12,6 +12,8 @@ COPY packages/database/package.json ./packages/database/package.json
 COPY apps/api/package.json ./apps/api/package.json
 COPY apps/web/package.json ./apps/web/package.json
 COPY apps/worker/package.json ./apps/worker/package.json
+COPY apps/infra-worker/package.json ./apps/infra-worker/package.json
+COPY apps/aws-runtime-worker/package.json ./apps/aws-runtime-worker/package.json
 
 RUN pnpm install --frozen-lockfile
 
@@ -43,6 +45,8 @@ COPY --from=builder /repo/packages/database/prisma ./packages/database/prisma
 COPY --from=builder /repo/apps/worker/package.json ./apps/worker/package.json
 COPY --from=builder /repo/apps/worker/dist ./apps/worker/dist
 COPY --from=builder /repo/apps/worker/node_modules ./apps/worker/node_modules
+
+RUN mkdir -p /var/deployforge-staging && chown -R node:node /var/deployforge-staging
 
 USER node
 

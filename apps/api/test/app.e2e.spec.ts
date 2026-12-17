@@ -32,7 +32,7 @@ function extractCookie(
   return match.split(';')[0];
 }
 
-describe.skipIf(!RUN_DB_TESTS)('DeployForge API Brick 1 integration', () => {
+describe.skipIf(!RUN_DB_TESTS)('DeployForge API core integration', () => {
   let app: INestApplication;
   let prisma: PrismaService;
   let queueService: QueueService;
@@ -197,6 +197,12 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge API Brick 1 integration', () => {
       rateLimitError: false,
     };
 
+    await prisma.vulnerabilityScanResult.deleteMany();
+    await prisma.buildArtifact.deleteMany();
+    await prisma.buildLogEntry.deleteMany();
+    await prisma.buildStage.deleteMany();
+    await prisma.buildAttempt.deleteMany();
+    await prisma.trustedRepository.deleteMany();
     await prisma.deploymentOutbox.deleteMany();
     await prisma.deploymentEvent.deleteMany();
     await prisma.deploymentRun.deleteMany();
@@ -534,7 +540,7 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge API Brick 1 integration', () => {
       .post('/api/v1/projects')
       .set('Cookie', [userA.sessionCookie, userA.csrfCookie])
       .set('X-CSRF-Token', userA.csrfToken)
-      .send({ name: 'Platform Service', description: 'Brick 2 test project' })
+      .send({ name: 'Platform Service', description: 'Repository integration test project' })
       .expect(201);
     const projectId = projRes.body.id as string;
 
@@ -739,14 +745,14 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge API Brick 1 integration', () => {
   });
 
   it('queues immutable runs via transactional outbox, enforces idempotency and single active slot per target, survives Redis outage, cancels, retries, streams SSE replay, and isolates owners', async () => {
-    const userA = await signupUser('brick3-a@example.com', 'User A', 'password123');
-    const userB = await signupUser('brick3-b@example.com', 'User B', 'password123');
+    const userA = await signupUser('queue-a@example.com', 'User A', 'password123');
+    const userB = await signupUser('queue-b@example.com', 'User B', 'password123');
 
     const projRes = await request(app.getHttpServer())
       .post('/api/v1/projects')
       .set('Cookie', [userA.sessionCookie, userA.csrfCookie])
       .set('X-CSRF-Token', userA.csrfToken)
-      .send({ name: 'Brick 3 Service', description: 'Queue & SSE test' })
+      .send({ name: 'Queue SSE Service', description: 'Queue & SSE test' })
       .expect(201);
     const projectId = projRes.body.id as string;
 
@@ -792,7 +798,7 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge API Brick 1 integration', () => {
         target: 'LOCAL',
         key: 'SESSION_KEY',
         isSecret: true,
-        value: 'super-secret-brick3-value',
+        value: 'super-secret-queue-value',
       })
       .expect(200);
 
@@ -800,7 +806,7 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge API Brick 1 integration', () => {
       .post(`/api/v1/projects/${projectId}/deployments/prepare`)
       .set('Cookie', [userA.sessionCookie, userA.csrfCookie])
       .set('X-CSRF-Token', userA.csrfToken)
-      .send({ target: 'LOCAL', idempotencyKey: 'prep-brick3-local-1' })
+      .send({ target: 'LOCAL', idempotencyKey: 'prep-queue-local-1' })
       .expect(201);
     const preparedId = prepLocal.body.id as string;
 
@@ -842,7 +848,7 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge API Brick 1 integration', () => {
     });
     expect(pendingOutbox).toHaveLength(1);
     expect(pendingOutbox[0].status).toBe('PENDING');
-    expect(JSON.stringify(pendingOutbox[0].payload)).not.toContain('super-secret-brick3-value');
+    expect(JSON.stringify(pendingOutbox[0].payload)).not.toContain('super-secret-queue-value');
 
     // Recover Redis (wait past 200ms test backoff) and run relay twice (simulating relay restart)
     enqueueSpy.mockRestore();
@@ -920,7 +926,7 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge API Brick 1 integration', () => {
         target: 'LOCAL',
         key: 'SESSION_KEY',
         isSecret: true,
-        value: 'rotated-brick3-secret',
+        value: 'rotated-queue-secret',
       })
       .expect(200);
 
@@ -936,8 +942,8 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge API Brick 1 integration', () => {
     expect(detailAfterEdits.body.run.variableRefs).toEqual([
       { key: 'SESSION_KEY', isSecret: true, version: 1 },
     ]);
-    expect(JSON.stringify(detailAfterEdits.body)).not.toContain('super-secret-brick3-value');
-    expect(JSON.stringify(detailAfterEdits.body)).not.toContain('rotated-brick3-secret');
+    expect(JSON.stringify(detailAfterEdits.body)).not.toContain('super-secret-queue-value');
+    expect(JSON.stringify(detailAfterEdits.body)).not.toContain('rotated-queue-secret');
 
     // 4. Cancel queued run -> releases slot & allows retry
     const cancelledRes = await request(app.getHttpServer())
@@ -991,5 +997,141 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge API Brick 1 integration', () => {
       .set('X-CSRF-Token', userA.csrfToken)
       .expect(409);
     expect(terminalCancel.body.code).toBe('RUN_ALREADY_TERMINAL');
+  });
+
+  it('enforces execution authorization policy on manual Start build, exposes build status, and streams build logs/artifacts', async () => {
+    const userA = await signupUser('build-a@example.com', 'Build Owner', 'password123');
+    const userB = await signupUser('build-b@example.com', 'Build Other', 'password123');
+
+    const projRes = await request(app.getHttpServer())
+      .post('/api/v1/projects')
+      .set('Cookie', [userA.sessionCookie, userA.csrfCookie])
+      .set('X-CSRF-Token', userA.csrfToken)
+      .send({ name: 'Container Build Service', description: 'Build policy & logs test' })
+      .expect(201);
+    const projectId = projRes.body.id as string;
+
+    // Connect GitHub and bind untrusted repository (asha-gh/private-service is NOT in BUILD_ALLOWED_REPOS)
+    const authStart = await request(app.getHttpServer())
+      .post(`/api/v1/projects/${projectId}/github/authorize`)
+      .set('Cookie', [userA.sessionCookie, userA.csrfCookie])
+      .set('X-CSRF-Token', userA.csrfToken)
+      .expect(200);
+    const rawState = new URL(authStart.body.authorizeUrl as string).searchParams.get('state')!;
+    await request(app.getHttpServer())
+      .get(`/api/v1/integrations/github/callback?code=good&state=${encodeURIComponent(rawState)}`)
+      .set('Cookie', [userA.sessionCookie])
+      .expect(302);
+
+    await request(app.getHttpServer())
+      .put(`/api/v1/projects/${projectId}/repository`)
+      .set('Cookie', [userA.sessionCookie, userA.csrfCookie])
+      .set('X-CSRF-Token', userA.csrfToken)
+      .send({ installationId: '111', githubRepoId: '55501', branch: 'main' })
+      .expect(200);
+
+    await request(app.getHttpServer())
+      .put(`/api/v1/projects/${projectId}/config`)
+      .set('Cookie', [userA.sessionCookie, userA.csrfCookie])
+      .set('X-CSRF-Token', userA.csrfToken)
+      .send({
+        target: 'LOCAL',
+        framework: 'NODE_SERVICE',
+        repoRoot: 'app',
+        startCommand: 'npm start',
+        containerPort: 3000,
+        healthCheckPath: '/',
+      })
+      .expect(200);
+
+    const prep = await request(app.getHttpServer())
+      .post(`/api/v1/projects/${projectId}/deployments/prepare`)
+      .set('Cookie', [userA.sessionCookie, userA.csrfCookie])
+      .set('X-CSRF-Token', userA.csrfToken)
+      .send({ target: 'LOCAL', idempotencyKey: 'prep-build-001' })
+      .expect(201);
+
+    // Build status endpoint reports policy cleanly even when Jenkins is unreachable
+    const statusRes = await request(app.getHttpServer())
+      .get(`/api/v1/projects/${projectId}/build-status`)
+      .set('Cookie', [userA.sessionCookie])
+      .expect(200);
+    expect(statusRes.body.executionAuthorizedForRepo).toBe(false);
+    expect(statusRes.body.trustedRepositories).toContain('Scorpion950/DeployForge');
+
+    // Developer role cannot add trusted repositories
+    await request(app.getHttpServer())
+      .post('/api/v1/integrations/build/trusted-repositories')
+      .set('Cookie', [userA.sessionCookie, userA.csrfCookie])
+      .set('X-CSRF-Token', userA.csrfToken)
+      .send({ repoFullName: 'asha-gh/private-service' })
+      .expect(403);
+
+    // Queue preflight-only run, mark READY_FOR_BUILD, verify manual Start build rejects untrusted repo with 403
+    const qRes = await request(app.getHttpServer())
+      .post(`/api/v1/projects/${projectId}/deployments/queue`)
+      .set('Cookie', [userA.sessionCookie, userA.csrfCookie])
+      .set('X-CSRF-Token', userA.csrfToken)
+      .send({
+        preparedDeploymentId: prep.body.id,
+        idempotencyKey: 'queue-build-001',
+        autoStartBuild: false,
+      })
+      .expect(201);
+    const runId = qRes.body.id as string;
+
+    await prisma.deploymentRun.update({
+      where: { id: runId },
+      data: { status: 'READY_FOR_BUILD', readyForBuildAt: new Date() },
+    });
+
+    const deniedBuild = await request(app.getHttpServer())
+      .post(`/api/v1/projects/${projectId}/runs/${runId}/build`)
+      .set('Cookie', [userA.sessionCookie, userA.csrfCookie])
+      .set('X-CSRF-Token', userA.csrfToken)
+      .send({})
+      .expect(403);
+    expect(deniedBuild.body.code).toBe('REPOSITORY_EXECUTION_NOT_AUTHORIZED');
+
+    // Cross-owner cannot inspect logs, artifacts, scans, or start build
+    await request(app.getHttpServer())
+      .post(`/api/v1/projects/${projectId}/runs/${runId}/build`)
+      .set('Cookie', [userB.sessionCookie, userB.csrfCookie])
+      .set('X-CSRF-Token', userB.csrfToken)
+      .send({})
+      .expect(404);
+    await request(app.getHttpServer())
+      .get(`/api/v1/projects/${projectId}/runs/${runId}/logs`)
+      .set('Cookie', [userB.sessionCookie])
+      .expect(404);
+
+    // Authorize repo via operator DB policy, then start build -> transitions to BUILD_QUEUED
+    await prisma.trustedRepository.create({
+      data: { repoFullName: 'asha-gh/private-service', enabled: true, notes: 'test' },
+    });
+    const started = await request(app.getHttpServer())
+      .post(`/api/v1/projects/${projectId}/runs/${runId}/build`)
+      .set('Cookie', [userA.sessionCookie, userA.csrfCookie])
+      .set('X-CSRF-Token', userA.csrfToken)
+      .send({})
+      .expect(200);
+    expect(started.body.run.status).toBe('BUILD_QUEUED');
+
+    // Insert persisted build logs + complete run -> verify logs endpoint & SSE replay
+    const logEntry = await prisma.buildLogEntry.create({
+      data: {
+        deploymentRunId: runId,
+        level: 'INFO',
+        lineNumber: 1,
+        source: 'JENKINS',
+        message: '[DF_STAGE:IMAGE_GENERATION] Built image successfully',
+      },
+    });
+    const logsRes = await request(app.getHttpServer())
+      .get(`/api/v1/projects/${projectId}/runs/${runId}/logs?search=Built`)
+      .set('Cookie', [userA.sessionCookie])
+      .expect(200);
+    expect(logsRes.body.logs).toHaveLength(1);
+    expect(logsRes.body.logs[0].seq).toBe(logEntry.seq);
   });
 });

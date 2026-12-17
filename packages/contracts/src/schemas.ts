@@ -2,11 +2,15 @@ import { z } from 'zod';
 import {
   DEPLOY_TARGET_VALUES,
   ENV_VAR_KEY_REGEX,
+  INFRA_OPERATION_TYPE_VALUES,
+  RUNTIME_OPERATION_TYPE_VALUES,
+  isPublicUnicastIpv4Cidr,
   isSafeCommandString,
   isSafeHealthCheckPath,
   isSafeRepoRelativePath,
   normalizeRepoRelativePath,
 } from './constants.js';
+import { AWS_DEMO_ALLOWED_INSTANCE_TYPES } from './infra-pricing.js';
 
 export const DisplayNameSchema = z
   .string({ required_error: 'Display name is required.' })
@@ -225,12 +229,145 @@ export const QueueDeploymentSchema = z
       .string({ required_error: 'Prepared deployment ID is required.' })
       .uuid('Prepared deployment ID must be a valid UUID.'),
     idempotencyKey: IdempotencyKeySchema,
+    autoStartBuild: z.boolean().optional().default(true),
+    deployAfterBuild: z.boolean().optional().default(false),
   })
   .strict();
+
+export const DeployPreparedSchema = z
+  .object({
+    preparedDeploymentId: z
+      .string({ required_error: 'Prepared deployment ID is required.' })
+      .uuid('Prepared deployment ID must be a valid UUID.'),
+    idempotencyKey: IdempotencyKeySchema,
+  })
+  .strict();
+
+export const DeployArtifactSchema = z
+  .object({
+    target: DeployTargetSchema.optional(),
+    artifactId: z.string().uuid('Artifact ID must be a valid UUID.').optional(),
+    deploymentRunId: z.string().uuid('Deployment run ID must be a valid UUID.').optional(),
+    imageDigest: z
+      .string()
+      .trim()
+      .regex(/^sha256:[0-9a-f]{64}$/, 'Image digest must be a valid SHA-256 digest.')
+      .optional(),
+    idempotencyKey: IdempotencyKeySchema,
+  })
+  .strict()
+  .refine(
+    (v) => Boolean(v.artifactId || v.deploymentRunId),
+    { message: 'Provide either artifactId or deploymentRunId to deploy an existing image.' },
+  );
+
+export const RuntimeLifecycleActionSchema = z
+  .object({
+    target: DeployTargetSchema.optional(),
+    idempotencyKey: IdempotencyKeySchema,
+  })
+  .strict();
+
+export const RuntimeOperationJobPayloadSchema = z
+  .object({
+    kind: z.literal('RUNTIME_OPERATION'),
+    runtimeOperationId: z.string().uuid(),
+    runtimeId: z.string().uuid(),
+    projectId: z.string().uuid(),
+    type: z.enum(RUNTIME_OPERATION_TYPE_VALUES),
+    expectedGeneration: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+
+export const AwsRuntimeOperationJobPayloadSchema = z
+  .object({
+    kind: z.literal('AWS_RUNTIME_OPERATION'),
+    runtimeOperationId: z.string().uuid(),
+    runtimeId: z.string().uuid(),
+    projectId: z.string().uuid(),
+    type: z.enum(RUNTIME_OPERATION_TYPE_VALUES),
+    expectedGeneration: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+
+export const RollbackReleaseSchema = z
+  .object({
+    target: DeployTargetSchema.optional(),
+    expectedCurrentGeneration: z.number().int().nonnegative('Expected generation must be >= 0.'),
+    idempotencyKey: IdempotencyKeySchema,
+    reason: z.string().trim().max(300).optional().default('Manual rollback requested by owner'),
+    confirmRollback: z.literal(true, {
+      errorMap: () => ({ message: 'Confirm rollback before switching traffic.' }),
+    }),
+  })
+  .strict();
+
+export const RetireReleaseSchema = z
+  .object({
+    reason: z
+      .string()
+      .trim()
+      .min(3, 'Provide a short reason for retiring rollback eligibility.')
+      .max(300),
+  })
+  .strict();
+
+export const UpdateAutomationRuleSchema = z
+  .object({
+    target: DeployTargetSchema,
+    enabled: z.boolean(),
+    branch: z
+      .string({ required_error: 'Select the exact branch to deploy automatically.' })
+      .trim()
+      .min(1, 'Branch is required.')
+      .max(120),
+    expectedVersion: z.number().int().nonnegative().optional(),
+    confirmPolicy: z.boolean().optional().default(false),
+    awsOperatorOptIn: z.boolean().optional().default(false),
+  })
+  .strict();
+
+export const ResumeAutomationRuleSchema = z
+  .object({
+    target: DeployTargetSchema,
+    expectedVersion: z.number().int().nonnegative().optional(),
+    confirmResume: z.literal(true, {
+      errorMap: () => ({ message: 'Confirm resuming automatic deployments for future pushes.' }),
+    }),
+  })
+  .strict();
+
+export const GitHubPushIntentJobPayloadSchema = z
+  .object({
+    kind: z.literal('GITHUB_PUSH_INTENT'),
+    webhookIntentId: z.string().uuid(),
+    projectId: z.string().uuid(),
+    ruleId: z.string().uuid(),
+    target: DeployTargetSchema,
+  })
+  .strict();
+
+export const StartBuildSchema = z
+  .object({
+    idempotencyKey: IdempotencyKeySchema.optional(),
+  })
+  .strict()
+  .optional()
+  .default({});
 
 export const RetryDeploymentRunSchema = z
   .object({
     idempotencyKey: IdempotencyKeySchema,
+  })
+  .strict();
+
+export const TrustedRepositorySchema = z
+  .object({
+    repoFullName: z
+      .string({ required_error: 'Repository full name is required.' })
+      .trim()
+      .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, 'Enter repository as owner/name.'),
+    notes: z.string().trim().max(300).optional().default(''),
   })
   .strict();
 
@@ -240,6 +377,7 @@ export const DeploymentJobPayloadSchema = z
     projectId: z.string().uuid(),
     preparedDeploymentId: z.string().uuid(),
     target: DeployTargetSchema,
+    action: z.enum(['VALIDATE', 'BUILD']).optional(),
   })
   .strict();
 
@@ -325,6 +463,201 @@ export type UpdateBranchInput = z.infer<typeof UpdateBranchSchema>;
 export type SaveAppConfigInput = z.infer<typeof SaveAppConfigSchema>;
 export type UpsertVariableInput = z.infer<typeof UpsertVariableSchema>;
 export type PrepareDeploymentInput = z.infer<typeof PrepareDeploymentSchema>;
-export type QueueDeploymentInput = z.infer<typeof QueueDeploymentSchema>;
+export type QueueDeploymentInput = z.input<typeof QueueDeploymentSchema>;
+export type DeployPreparedInput = z.infer<typeof DeployPreparedSchema>;
+export type DeployArtifactInput = z.infer<typeof DeployArtifactSchema>;
+export type RuntimeLifecycleActionInput = z.infer<typeof RuntimeLifecycleActionSchema>;
+export type StartBuildInput = z.input<typeof StartBuildSchema>;
 export type RetryDeploymentRunInput = z.infer<typeof RetryDeploymentRunSchema>;
+export type TrustedRepositoryInput = z.input<typeof TrustedRepositorySchema>;
+export const SaveInfraConfigSchema = z
+  .object({
+    environmentName: z.literal('aws-demo').default('aws-demo'),
+    region: z.literal('ap-south-1').default('ap-south-1'),
+    availabilityZone: z
+      .string({ required_error: 'Availability zone is required.' })
+      .trim()
+      .regex(/^ap-south-1[a-z]$/, 'Select a valid Mumbai Availability Zone (e.g. ap-south-1a).'),
+    instanceType: z.enum(AWS_DEMO_ALLOWED_INSTANCE_TYPES, {
+      errorMap: () => ({ message: 'Choose an approved instance type (t3.micro, t3.small, or c7i-flex.large).' }),
+    }),
+    vpcCidr: z
+      .string()
+      .trim()
+      .regex(
+        /^(10\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[0-1])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}\/(1[6-9]|2[0-4])$/,
+        'Enter an RFC1918 IPv4 CIDR between /16 and /24 (e.g. 10.20.0.0/16).',
+      ),
+    publicSubnetCidr: z
+      .string()
+      .trim()
+      .regex(
+        /^(10\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[0-1])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}\/(2[0-8])$/,
+        'Enter a valid private IPv4 subnet CIDR between /20 and /28.',
+      ),
+    rootVolumeSizeGb: z
+      .number({ invalid_type_error: 'Root EBS size must be a whole number.' })
+      .int('Root EBS size must be a whole number.')
+      .min(30, 'Amazon Linux 2023 requires at least 30 GiB.')
+      .max(80, 'Demo EBS volumes are capped at 80 GiB.'),
+    rootVolumeDeleteOnTermination: z.boolean().default(true),
+    assignPublicIp: z.boolean().default(true),
+    enableEcr: z.boolean().default(true),
+    appIngressCidr: z
+      .union([z.string().trim(), z.null()])
+      .optional()
+      .transform((val) => (val === undefined || val === null || val === '' ? null : val))
+      .refine((val) => val === null || isPublicUnicastIpv4Cidr(val), {
+        message: 'Application ingress CIDR must be empty (closed) or a public unicast IPv4 /32 address (e.g. 203.0.113.25/32).',
+      }),
+    appHttpDemoAcknowledged: z.boolean().optional().default(false),
+    instanceProfileName: z
+      .string()
+      .trim()
+      .regex(/^[A-Za-z0-9+=,.@_-]{1,64}$/, 'Instance profile name contains invalid characters.')
+      .optional(),
+    pinnedAmiId: z
+      .string()
+      .trim()
+      .regex(/^ami-[0-9a-f]{8,17}$/, 'AMI ID must look like ami-0123456789abcdef0.')
+      .optional()
+      .nullable(),
+    estimatedDemoHours: z.number().int().min(1).max(24).default(4),
+    enableCloudWatchLogs: z.boolean().optional().default(false),
+    cloudWatchLogRetentionDays: z
+      .number()
+      .int()
+      .refine((v) => [1, 3, 5, 7, 14, 30].includes(v), {
+        message: 'CloudWatch log retention must be 1, 3, 5, 7, 14, or 30 days.',
+      })
+      .optional()
+      .default(7),
+    preflightAcknowledgements: z
+      .object({
+        confirmedAccountAndBilling: z.boolean(),
+        confirmedServiceQuotas: z.boolean(),
+        acknowledgedCostAndUnknowns: z.boolean(),
+        operatorNotes: z.string().trim().max(500).optional().default(''),
+      })
+      .strict(),
+  })
+  .strict()
+  .refine((v) => !v.appIngressCidr || v.appHttpDemoAcknowledged, {
+    message: 'Acknowledge plain HTTP non-sensitive demo transport before opening an IPv4 /32 ingress rule.',
+    path: ['appHttpDemoAcknowledged'],
+  });
+
+export const LinkPendingAwsDeploySchema = z
+  .object({
+    preparedDeploymentId: z.string().uuid('Prepared deployment ID must be a valid UUID.'),
+    idempotencyKey: IdempotencyKeySchema,
+  })
+  .strict();
+
+export const DeleteEcrImagesSchema = z
+  .object({
+    imageDigests: z
+      .array(z.string().trim().regex(/^sha256:[0-9a-f]{64}$/, 'Invalid SHA-256 image digest.'))
+      .min(1, 'Select at least one non-active image digest to delete.')
+      .max(25, 'Delete at most 25 digests per reviewed action.'),
+    confirmRepositoryName: z.string().trim().min(1, 'Type the ECR repository name to confirm deletion.'),
+  })
+  .strict();
+
+export const EstimateInfraCostSchema = z
+  .object({
+    instanceType: z.enum(AWS_DEMO_ALLOWED_INSTANCE_TYPES),
+    rootVolumeSizeGb: z.number().int().min(30).max(80),
+    assignPublicIp: z.boolean(),
+    enableEcr: z.boolean(),
+    estimatedDemoHours: z.number().int().min(1).max(24).optional().default(4),
+  })
+  .strict();
+
+export const QueueInfraOperationSchema = z
+  .object({
+    idempotencyKey: IdempotencyKeySchema,
+  })
+  .strict();
+
+export const ApproveInfraPlanSchema = z
+  .object({
+    note: z.string().trim().max(500).optional().default(''),
+    confirmCostAcknowledgement: z.literal(true, {
+      errorMap: () => ({ message: 'Confirm the cost scenarios and unknown charges before approving.' }),
+    }),
+  })
+  .strict();
+
+export const RejectInfraPlanSchema = z
+  .object({
+    reason: z
+      .string({ required_error: 'Enter a rejection reason.' })
+      .trim()
+      .min(3, 'Rejection reason must be at least 3 characters.')
+      .max(500),
+  })
+  .strict();
+
+export const ExecuteInfraPlanSchema = z
+  .object({
+    idempotencyKey: IdempotencyKeySchema,
+    typedEnvironmentConfirm: z
+      .string()
+      .trim()
+      .max(64)
+      .optional(),
+  })
+  .strict();
+
+export const InfraOperationJobPayloadSchema = z
+  .object({
+    kind: z.literal('INFRA_OPERATION'),
+    infraOperationId: z.string().uuid(),
+    environmentId: z.string().uuid(),
+    projectId: z.string().uuid(),
+    type: z.enum(INFRA_OPERATION_TYPE_VALUES),
+    fencingToken: z.string().min(8),
+  })
+  .strict();
+
+export type SaveInfraConfigInput = z.infer<typeof SaveInfraConfigSchema>;
+export type EstimateInfraCostInput = z.infer<typeof EstimateInfraCostSchema>;
+export type QueueInfraOperationInput = z.infer<typeof QueueInfraOperationSchema>;
+export type ApproveInfraPlanInput = z.infer<typeof ApproveInfraPlanSchema>;
+export type RejectInfraPlanInput = z.infer<typeof RejectInfraPlanSchema>;
+export type ExecuteInfraPlanInput = z.infer<typeof ExecuteInfraPlanSchema>;
+export type InfraOperationJobPayload = z.infer<typeof InfraOperationJobPayloadSchema>;
+export type AwsRuntimeOperationJobPayload = z.infer<typeof AwsRuntimeOperationJobPayloadSchema>;
+export type GitHubPushIntentJobPayload = z.infer<typeof GitHubPushIntentJobPayloadSchema>;
+export type RollbackReleaseInput = z.infer<typeof RollbackReleaseSchema>;
+export type RetireReleaseInput = z.infer<typeof RetireReleaseSchema>;
+export type UpdateAutomationRuleInput = z.infer<typeof UpdateAutomationRuleSchema>;
+export type ResumeAutomationRuleInput = z.infer<typeof ResumeAutomationRuleSchema>;
+export type LinkPendingAwsDeployInput = z.infer<typeof LinkPendingAwsDeploySchema>;
+export type DeleteEcrImagesInput = z.infer<typeof DeleteEcrImagesSchema>;
+
+export const UpdateMonitoringPreferencesSchema = z
+  .object({
+    cloudwatchMetricsEnabled: z.boolean().optional(),
+    cloudwatchLogsEnabled: z.boolean().optional(),
+  })
+  .strict();
+
+export type UpdateMonitoringPreferencesInput = z.infer<typeof UpdateMonitoringPreferencesSchema>;
+
+export const MonitoringQuerySchema = z
+  .object({
+    target: z.enum(['LOCAL', 'AWS']).optional(),
+    range: z.enum(['1h', '24h']).optional().default('1h'),
+  })
+  .strict();
+
 export type DeploymentJobPayload = z.infer<typeof DeploymentJobPayloadSchema>;
+export type RuntimeOperationJobPayload = z.infer<typeof RuntimeOperationJobPayloadSchema>;
+export type BullMQOrchestrationJobPayload =
+  | DeploymentJobPayload
+  | RuntimeOperationJobPayload
+  | AwsRuntimeOperationJobPayload
+  | InfraOperationJobPayload
+  | GitHubPushIntentJobPayload;

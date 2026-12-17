@@ -1,3 +1,6 @@
+import {
+  DEPLOYMENT_RUN_STATUS_VALUES,
+} from '@deployforge/contracts';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export class SaveAppConfigBodyDto {
@@ -230,6 +233,22 @@ export class QueueDeploymentBodyDto {
 
   @ApiProperty({ type: String, example: 'queue-20261216-001' })
   idempotencyKey!: string;
+
+  @ApiPropertyOptional({ type: Boolean, default: true })
+  autoStartBuild?: boolean;
+}
+
+export class StartBuildBodyDto {
+  @ApiPropertyOptional({ type: String, example: 'build-20261216-001' })
+  idempotencyKey?: string;
+}
+
+export class TrustedRepositoryBodyDto {
+  @ApiProperty({ type: String, example: 'Scorpion950/DeployForge' })
+  repoFullName!: string;
+
+  @ApiPropertyOptional({ type: String, example: 'Trusted sample platform repo' })
+  notes?: string;
 }
 
 export class RetryDeploymentRunBodyDto {
@@ -293,9 +312,9 @@ export class DeploymentRunDocDto {
 
   @ApiProperty({
     type: String,
-    enum: ['QUEUED', 'VALIDATING', 'READY_FOR_BUILD', 'FAILED', 'CANCELLED'],
+    enum: [...DEPLOYMENT_RUN_STATUS_VALUES],
   })
-  status!: 'QUEUED' | 'VALIDATING' | 'READY_FOR_BUILD' | 'FAILED' | 'CANCELLED';
+  status!: string;
 
   @ApiProperty({ type: String })
   githubRepoId!: string;
@@ -379,9 +398,9 @@ export class DeploymentEventDocDto {
 
   @ApiProperty({
     type: String,
-    enum: ['QUEUED', 'VALIDATING', 'READY_FOR_BUILD', 'FAILED', 'CANCELLED'],
+    enum: [...DEPLOYMENT_RUN_STATUS_VALUES],
   })
-  status!: 'QUEUED' | 'VALIDATING' | 'READY_FOR_BUILD' | 'FAILED' | 'CANCELLED';
+  status!: string;
 
   @ApiProperty({ type: Number })
   attemptNumber!: number;
@@ -407,4 +426,45 @@ export class DeploymentRunDetailDocDto {
 
   @ApiProperty({ type: () => [DeploymentEventDocDto] })
   events!: DeploymentEventDocDto[];
+
+  @ApiProperty({ type: [Object] })
+  stages!: unknown[];
+
+  @ApiProperty({ type: [Object] })
+  buildAttempts!: unknown[];
+
+  @ApiPropertyOptional({ type: Object, nullable: true })
+  latestArtifact!: unknown | null;
+
+  @ApiPropertyOptional({ type: Object, nullable: true })
+  latestScan!: unknown | null;
+
+  @ApiProperty({ type: [Object] })
+  logs!: unknown[];
+}
+
+export class BuildServiceStatusDocDto {
+  @ApiProperty({ type: Boolean })
+  jenkinsConfigured!: boolean;
+
+  @ApiProperty({ type: Boolean })
+  jenkinsAvailable!: boolean;
+
+  @ApiProperty({ type: String })
+  jenkinsMessage!: string;
+
+  @ApiProperty({ type: Boolean })
+  registryAvailable!: boolean;
+
+  @ApiProperty({ type: Boolean })
+  buildkitConfigured!: boolean;
+
+  @ApiPropertyOptional({ type: Boolean })
+  executionAuthorizedForRepo?: boolean;
+
+  @ApiPropertyOptional({ type: String, nullable: true })
+  executionPolicyReason?: string | null;
+
+  @ApiProperty({ type: [String] })
+  trustedRepositories!: string[];
 }

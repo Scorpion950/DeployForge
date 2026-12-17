@@ -1,38 +1,86 @@
 import { Link } from 'react-router-dom';
-import { formatDateTime } from '../../lib/format';
-import { useDeploymentRunsQuery } from '../../lib/queries';
-import { Alert, Badge, Button, Card } from '../ui/Primitives';
+import { formatDateTime, formatDurationMs } from '../../lib/format';
+import {
+  useDeploymentRunsQuery,
+  useProjectBuildStatusQuery,
+} from '../../lib/queries';
+import { Alert, Badge, Button, Card, Skeleton } from '../ui/Primitives';
 import { CopyShaButton } from './CopyShaButton';
 import { RunStatusBadge } from './RunStatusBadge';
 
+function computeRunDurationMs(run: {
+  startedAt: string | null;
+  buildStartedAt: string | null;
+  finishedAt: string | null;
+}): number | null {
+  const startIso = run.startedAt ?? run.buildStartedAt;
+  if (!startIso || !run.finishedAt) {
+    return null;
+  }
+  const diff = new Date(run.finishedAt).getTime() - new Date(startIso).getTime();
+  return diff >= 0 ? diff : null;
+}
+
 export function DeploymentRunsPanel({ projectId }: { projectId: string }) {
   const runsQuery = useDeploymentRunsQuery(projectId, true);
+  const buildStatusQuery = useProjectBuildStatusQuery(projectId, true);
   const runs = runsQuery.data?.runs ?? [];
+  const buildStatus = buildStatusQuery.data;
 
   return (
     <Card className="p-6 space-y-5">
       <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border pb-4">
         <div className="min-w-0">
           <h2 className="text-lg font-semibold text-ink">
-            4. Deployment runs &amp; preflight history
+            Deployment &amp; build history
           </h2>
           <p className="mt-0.5 text-sm text-ink-muted">
-            Persistent validation runs queued from immutable snapshots. Reopen any run to inspect
-            live worker events or take action.
+            Persistent preflight and Jenkins build runs. Open any run to watch live logs, inspect
+            vulnerability scans, or deploy verified artifacts.
           </p>
         </div>
         <Button
           variant="secondary"
           className="px-3 py-1.5 text-xs"
-          onClick={() => void runsQuery.refetch()}
+          onClick={() => {
+            void runsQuery.refetch();
+            void buildStatusQuery.refetch();
+          }}
           disabled={runsQuery.isFetching}
         >
           {runsQuery.isFetching ? 'Refreshing...' : 'Refresh'}
         </Button>
       </div>
 
+      {buildStatus ? (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-ink-secondary">
+          <Badge tone={buildStatus.jenkinsAvailable ? 'success' : 'warning'}>
+            {buildStatus.jenkinsAvailable ? 'Jenkins connected' : 'Jenkins unavailable'}
+          </Badge>
+          <Badge tone={buildStatus.registryAvailable ? 'success' : 'neutral'}>
+            {buildStatus.registryAvailable ? 'Registry ready' : 'Registry unavailable'}
+          </Badge>
+          {buildStatus.executionAuthorizedForRepo !== undefined ? (
+            <Badge tone={buildStatus.executionAuthorizedForRepo ? 'success' : 'danger'}>
+              {buildStatus.executionAuthorizedForRepo
+                ? 'Repo execution authorized'
+                : 'Repo execution not authorized'}
+            </Badge>
+          ) : null}
+          {!buildStatus.jenkinsAvailable ? (
+            <span className="text-ink-muted">{buildStatus.jenkinsMessage}</span>
+          ) : buildStatus.executionAuthorizedForRepo === false &&
+            buildStatus.executionPolicyReason ? (
+            <span className="text-danger">{buildStatus.executionPolicyReason}</span>
+          ) : null}
+        </div>
+      ) : null}
+
       {runsQuery.isLoading ? (
-        <p className="text-sm text-ink-muted">Loading deployment runs...</p>
+        <div className="space-y-3" aria-label="Loading deployment history" role="status">
+          <Skeleton className="h-20 w-full" />
+          <Skeleton className="h-20 w-full" />
+        </div>
       ) : runsQuery.isError ? (
         <Alert
           title="Could not load deployment runs"
@@ -49,14 +97,15 @@ export function DeploymentRunsPanel({ projectId }: { projectId: string }) {
         />
       ) : runs.length === 0 ? (
         <p className="text-sm text-ink-muted">
-          No deployment runs queued yet. Queue any prepared snapshot above to start preflight
-          validation.
+          No deployment runs queued yet. Queue any prepared snapshot above to validate and build an
+          immutable OCI image.
         </p>
       ) : (
-        <ul className="space-y-3">
-          {runs.map((run) => (
-            <li key={run.id}>
-              <div className="rounded-token border border-border bg-surface p-4 space-y-3">
+        <ul className="divide-y divide-border rounded-token border border-border bg-bg-secondary">
+          {runs.map((run) => {
+            const durationMs = computeRunDurationMs(run);
+            return (
+              <li key={run.id} className="p-4 space-y-3">
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
                     <RunStatusBadge status={run.status} />
@@ -65,7 +114,7 @@ export function DeploymentRunsPanel({ projectId }: { projectId: string }) {
                       {run.repoFullName} @ {run.branch}
                     </span>
                   </div>
-                  <span className="shrink-0 text-xs tabular-nums text-ink-muted">
+                  <span className="shrink-0 font-mono text-xs tabular-nums text-ink-muted">
                     {formatDateTime(run.createdAt)}
                   </span>
                 </div>
@@ -87,39 +136,57 @@ export function DeploymentRunsPanel({ projectId }: { projectId: string }) {
                         {run.configSnapshot.framework} v{run.configVersion}
                       </strong>
                     </span>
-                    <span className="tabular-nums">
-                      Attempt:{' '}
-                      <strong className="text-ink">
-                        {run.attemptNumber}/{run.maxAttempts}
-                      </strong>
-                    </span>
-                    {run.retryOfRunId ? (
-                      <span>
-                        Retry of{' '}
-                        <code className="font-mono text-ink">
-                          {run.retryOfRunId.slice(0, 8)}
-                        </code>
+                    {run.jenkinsBuildNumber ? (
+                      <span className="tabular-nums">
+                        Build <strong className="font-mono text-ink">#{run.jenkinsBuildNumber}</strong>
+                      </span>
+                    ) : null}
+                    {durationMs !== null ? (
+                      <span className="tabular-nums">
+                        Duration: <strong className="text-ink">{formatDurationMs(durationMs)}</strong>
+                      </span>
+                    ) : null}
+                    {run.latestArtifact ? (
+                      <span className="font-mono text-ink">
+                        {run.latestArtifact.imageDigest.slice(0, 19)}
+                      </span>
+                    ) : null}
+                    {run.latestScan ? (
+                      <span className="tabular-nums">
+                        Scan:{' '}
+                        <strong
+                          className={
+                            run.latestScan.policyOutcome === 'PASSED'
+                              ? 'text-success'
+                              : 'text-danger'
+                          }
+                        >
+                          {run.latestScan.policyOutcome === 'PASSED'
+                            ? `Passed (C:${run.latestScan.criticalCount} H:${run.latestScan.highCount})`
+                            : run.latestScan.policyOutcome}
+                        </strong>
                       </span>
                     ) : null}
                   </div>
 
                   <Link
                     to={`/projects/${encodeURIComponent(projectId)}/runs/${encodeURIComponent(run.id)}`}
-                    className="inline-flex items-center justify-center rounded-token border border-border bg-surface px-3 py-1.5 text-xs font-medium text-ink hover:bg-surface-muted transition-colors"
+                    className="df-pressable inline-flex items-center justify-center rounded-token border border-border bg-surface-muted px-3 py-1.5 text-xs font-medium text-ink hover:border-border-strong hover:bg-surface-elevated"
                   >
-                    View run
+                    {run.status === 'READY_FOR_BUILD' ? 'Review & build image' : 'View build'}
                   </Link>
                 </div>
 
-                {run.status === 'FAILED' && run.failureMessage ? (
+                {(run.status === 'FAILED' || run.status === 'TIMED_OUT') &&
+                run.failureMessage ? (
                   <p className="break-words text-xs font-medium text-danger">
                     {run.failureCode ? `${run.failureCode}: ` : ''}
                     {run.failureMessage}
                   </p>
                 ) : null}
-              </div>
-            </li>
-          ))}
+              </li>
+            );
+          })}
         </ul>
       )}
     </Card>

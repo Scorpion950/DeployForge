@@ -10,6 +10,8 @@ COPY packages/database/package.json ./packages/database/package.json
 COPY apps/api/package.json ./apps/api/package.json
 COPY apps/web/package.json ./apps/web/package.json
 COPY apps/worker/package.json ./apps/worker/package.json
+COPY apps/infra-worker/package.json ./apps/infra-worker/package.json
+COPY apps/aws-runtime-worker/package.json ./apps/aws-runtime-worker/package.json
 
 RUN pnpm install --frozen-lockfile --filter @deployforge/web...
 

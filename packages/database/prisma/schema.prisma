@@ -32,8 +32,145 @@ enum DeploymentRunStatus {
   QUEUED
   VALIDATING
   READY_FOR_BUILD
+  BUILD_QUEUED
+  BUILDING
+  SCANNING
+  IMAGE_READY
+  STARTING
+  HEALTH_CHECKING
+  ROUTING
+  RUNNING
   FAILED
   CANCELLED
+  TIMED_OUT
+}
+
+enum AppRuntimeState {
+  NOT_DEPLOYED
+  DEPLOYING
+  STARTING
+  HEALTH_CHECKING
+  ROUTING
+  RUNNING
+  STOPPED
+  UNHEALTHY
+  FAILED
+  REMOVED
+  RECOVERING
+}
+
+enum RuntimeSlot {
+  BLUE
+  GREEN
+}
+
+enum DeploymentReleaseSource {
+  MANUAL
+  GITHUB_PUSH
+  ROLLBACK
+  AUTO_RECOVERY
+}
+
+enum DeploymentReleaseStatus {
+  ACTIVE
+  RETAINED
+  ROLLED_BACK
+  FAILED_BEFORE_SWITCH
+  FAILED_AFTER_SWITCH
+  RETIRED
+}
+
+enum RollbackEligibility {
+  ELIGIBLE
+  RETIRED
+  EXPIRED
+  INCOMPATIBLE
+}
+
+enum WebhookDeliveryOutcome {
+  ACCEPTED
+  IGNORED
+  BLOCKED
+  DUPLICATE
+  SUPERSEDED
+  FAILED
+}
+
+enum AutomationTriggerStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  FAILED
+  CANCELLED
+  SUPERSEDED
+  BLOCKED
+}
+
+enum RuntimeDesiredState {
+  RUNNING
+  STOPPED
+  REMOVED
+}
+
+enum RuntimeOperationType {
+  DEPLOY
+  START
+  STOP
+  RESTART
+  REDEPLOY
+  REMOVE
+  REFRESH
+  ROLLBACK
+  AUTO_RECOVER
+}
+
+enum RuntimeOperationStatus {
+  QUEUED
+  IN_PROGRESS
+  SUCCEEDED
+  FAILED
+  CANCELLED
+  TIMED_OUT
+}
+
+enum RuntimeHealthStatus {
+  UNKNOWN
+  HEALTHY
+  UNHEALTHY
+}
+
+enum BuildStageName {
+  SOURCE_RETRIEVAL
+  DEPENDENCY_INSTALL
+  TESTS
+  APP_BUILD
+  IMAGE_GENERATION
+  VULNERABILITY_SCAN
+  SMOKE_TEST
+  ARTIFACT_REGISTRATION
+}
+
+enum BuildStageStatus {
+  PENDING
+  RUNNING
+  SUCCEEDED
+  SKIPPED
+  FAILED
+  CANCELLED
+  TIMED_OUT
+}
+
+enum VulnerabilityPolicyOutcome {
+  PASSED
+  FAILED_POLICY
+  SCANNER_ERROR
+}
+
+enum BuildLogLevel {
+  DEBUG
+  INFO
+  WARN
+  ERROR
 }
 
 enum DeploymentEventLevel {
@@ -45,6 +182,63 @@ enum DeploymentEventLevel {
 enum DeploymentOutboxStatus {
   PENDING
   PUBLISHED
+}
+
+enum InfraProvider {
+  AWS
+}
+
+enum InfraEnvironmentStatus {
+  NOT_CONFIGURED
+  VALIDATING
+  PLANNING
+  AWAITING_APPROVAL
+  APPLYING
+  VERIFYING
+  READY
+  DRIFTED
+  DESTROYING
+  DESTROYED
+  FAILED
+  NEEDS_RECONCILIATION
+}
+
+enum InfraOperationType {
+  PLAN
+  APPLY
+  DRIFT_CHECK
+  RECONCILE_PLAN
+  DESTROY_PLAN
+  DESTROY_APPLY
+  VERIFY
+}
+
+enum InfraOperationStatus {
+  QUEUED
+  IN_PROGRESS
+  AWAITING_APPROVAL
+  SUCCEEDED
+  FAILED
+  CANCELLED
+  TIMED_OUT
+}
+
+enum InfraPlanIntent {
+  CREATE
+  UPDATE
+  RECONCILE
+  NO_OP
+  DESTROY
+}
+
+enum InfraPlanApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  EXPIRED
+  SUPERSEDED
+  CONSUMED
+  FAILED_EXECUTION
 }
 
 model User {
@@ -60,7 +254,16 @@ model User {
   githubConnection    GitHubConnection?
   githubOAuthStates   GitHubOAuthState[]
   preparedDeployments PreparedDeployment[]
-  deploymentRuns      DeploymentRun[]
+  deploymentRuns       DeploymentRun[]
+  runtimeOperations    RuntimeOperation[]
+  infraOperations       InfraOperation[]
+  requestedInfraPlans   InfraPlan[]            @relation("InfraPlanRequester")
+  approvedInfraPlans    InfraPlan[]            @relation("InfraPlanApprover")
+  rejectedInfraPlans    InfraPlan[]            @relation("InfraPlanRejecter")
+  infraOperationEvents  InfraOperationEvent[]
+  pendingAwsDeployments PendingAwsDeployment[]
+  auditLogs             AuditLog[]
+  notifications         UserNotification[]
 
   @@map("users")
 }
@@ -95,7 +298,21 @@ model Project {
   variables           ProjectVariable[]
   preparedDeployments PreparedDeployment[]
   deploymentRuns      DeploymentRun[]
-  githubOAuthStates   GitHubOAuthState[]
+  buildArtifacts      BuildArtifact[]
+  runtimes            ApplicationRuntime[]
+  runtimeOperations   RuntimeOperation[]
+  infraEnvironment      InfraEnvironment?
+  infraPlans            InfraPlan[]
+  infraOperations       InfraOperation[]
+  githubOAuthStates     GitHubOAuthState[]
+  awsPublications       AwsArtifactPublication[]
+  pendingAwsDeployments PendingAwsDeployment[]
+  releases              DeploymentRelease[]
+  automationRules       ProjectAutomationRule[]
+  webhookIntents        WebhookDeploymentIntent[]
+  auditLogs             AuditLog[]
+  notifications         UserNotification[]
+  metricSamples         ProjectMetricSample[]
 
   @@unique([ownerId, slug])
   @@unique([ownerId, name])
@@ -233,6 +450,8 @@ model PreparedDeployment {
   idempotencyKey    String                   @map("idempotency_key")
   target            DeployTarget
   status            PreparedDeploymentStatus @default(PREPARED)
+  triggerSource     DeploymentReleaseSource  @default(MANUAL) @map("trigger_source")
+  webhookIntentId   String?                  @map("webhook_intent_id") @db.Uuid
   installationId    String?                  @map("installation_id")
   githubRepoId      String                   @map("github_repo_id")
   repoFullName      String                   @map("repo_full_name")
@@ -243,6 +462,7 @@ model PreparedDeployment {
   variableRefs      Json                     @map("variable_refs")
   createdAt         DateTime                 @default(now()) @map("created_at")
   runs              DeploymentRun[]
+  pendingAwsDeploys PendingAwsDeployment[]
 
   @@unique([projectId, idempotencyKey])
   @@index([projectId, createdAt])
@@ -250,50 +470,226 @@ model PreparedDeployment {
 }
 
 model DeploymentRun {
-  id                   String              @id @default(uuid()) @db.Uuid
-  projectId            String              @map("project_id") @db.Uuid
-  project              Project             @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  preparedDeploymentId String              @map("prepared_deployment_id") @db.Uuid
-  preparedDeployment   PreparedDeployment  @relation(fields: [preparedDeploymentId], references: [id], onDelete: Cascade)
-  requestedByUserId    String              @map("requested_by_user_id") @db.Uuid
-  requestedBy          User                @relation(fields: [requestedByUserId], references: [id], onDelete: Cascade)
-  retryOfRunId         String?             @map("retry_of_run_id") @db.Uuid
-  retryOfRun           DeploymentRun?      @relation("DeploymentRunRetries", fields: [retryOfRunId], references: [id], onDelete: SetNull)
-  retries              DeploymentRun[]     @relation("DeploymentRunRetries")
-  idempotencyKey       String              @map("idempotency_key")
+  id                   String                  @id @default(uuid()) @db.Uuid
+  projectId            String                  @map("project_id") @db.Uuid
+  project              Project                 @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  preparedDeploymentId String                  @map("prepared_deployment_id") @db.Uuid
+  preparedDeployment   PreparedDeployment      @relation(fields: [preparedDeploymentId], references: [id], onDelete: Cascade)
+  requestedByUserId    String                  @map("requested_by_user_id") @db.Uuid
+  requestedBy          User                    @relation(fields: [requestedByUserId], references: [id], onDelete: Cascade)
+  retryOfRunId         String?                 @map("retry_of_run_id") @db.Uuid
+  retryOfRun           DeploymentRun?          @relation("DeploymentRunRetries", fields: [retryOfRunId], references: [id], onDelete: SetNull)
+  retries              DeploymentRun[]         @relation("DeploymentRunRetries")
+  idempotencyKey       String                  @map("idempotency_key")
+  correlationId        String?                 @map("correlation_id")
+  autoStartBuild       Boolean                 @default(false) @map("auto_start_build")
+  deployAfterBuild     Boolean                 @default(false) @map("deploy_after_build")
   target               DeployTarget
-  status               DeploymentRunStatus @default(QUEUED)
-  installationId       String?             @map("installation_id")
-  githubRepoId         String              @map("github_repo_id")
-  repoFullName         String              @map("repo_full_name")
+  status               DeploymentRunStatus     @default(QUEUED)
+  triggerSource        DeploymentReleaseSource @default(MANUAL) @map("trigger_source")
+  webhookIntentId      String?                 @map("webhook_intent_id") @db.Uuid
+  installationId       String?                 @map("installation_id")
+  githubRepoId         String                  @map("github_repo_id")
+  repoFullName         String                  @map("repo_full_name")
   branch               String
-  commitSha            String              @map("commit_sha")
-  configVersion        Int                 @map("config_version")
-  configSnapshot       Json                @map("config_snapshot")
-  variableRefs         Json                @map("variable_refs")
-  attemptNumber        Int                 @default(0) @map("attempt_number")
-  maxAttempts          Int                 @default(3) @map("max_attempts")
-  claimToken           String?             @map("claim_token")
-  leaseExpiresAt       DateTime?           @map("lease_expires_at")
-  cancelRequestedAt    DateTime?           @map("cancel_requested_at")
-  failureCode          String?             @map("failure_code")
-  failureMessage       String?             @map("failure_message")
-  failureRetryable     Boolean?            @map("failure_retryable")
-  handoffSummary       Json?               @map("handoff_summary")
-  queuedAt             DateTime            @default(now()) @map("queued_at")
-  startedAt            DateTime?           @map("started_at")
-  readyForBuildAt      DateTime?           @map("ready_for_build_at")
-  finishedAt           DateTime?           @map("finished_at")
-  cancelledAt          DateTime?           @map("cancelled_at")
-  createdAt            DateTime            @default(now()) @map("created_at")
-  updatedAt            DateTime            @updatedAt @map("updated_at")
+  commitSha            String                  @map("commit_sha")
+  configVersion        Int                     @map("config_version")
+  configSnapshot       Json                    @map("config_snapshot")
+  variableRefs         Json                    @map("variable_refs")
+  attemptNumber        Int                     @default(0) @map("attempt_number")
+  buildAttemptNumber   Int                     @default(0) @map("build_attempt_number")
+  maxAttempts          Int                     @default(3) @map("max_attempts")
+  claimToken           String?                 @map("claim_token")
+  leaseExpiresAt       DateTime?               @map("lease_expires_at")
+  cancelRequestedAt    DateTime?               @map("cancel_requested_at")
+  failureCode          String?                 @map("failure_code")
+  failureMessage       String?                 @map("failure_message")
+  failureRetryable     Boolean?                @map("failure_retryable")
+  handoffSummary       Json?                   @map("handoff_summary")
+  jenkinsJobName       String?                 @map("jenkins_job_name")
+  jenkinsQueueId       String?                 @map("jenkins_queue_id")
+  jenkinsBuildNumber   Int?                    @map("jenkins_build_number")
+  jenkinsBuildUrl      String?                 @map("jenkins_build_url")
+  queuedAt             DateTime                @default(now()) @map("queued_at")
+  startedAt            DateTime?               @map("started_at")
+  readyForBuildAt      DateTime?               @map("ready_for_build_at")
+  buildStartedAt       DateTime?               @map("build_started_at")
+  buildFinishedAt      DateTime?               @map("build_finished_at")
+  imageReadyAt         DateTime?               @map("image_ready_at")
+  deployStartedAt      DateTime?               @map("deploy_started_at")
+  runningAt            DateTime?               @map("running_at")
+  timedOutAt           DateTime?               @map("timed_out_at")
+  finishedAt           DateTime?               @map("finished_at")
+  cancelledAt          DateTime?               @map("cancelled_at")
+  createdAt            DateTime                @default(now()) @map("created_at")
+  updatedAt            DateTime                @updatedAt @map("updated_at")
   events               DeploymentEvent[]
   outboxEntries        DeploymentOutbox[]
+  buildAttempts        BuildAttempt[]
+  stages               BuildStage[]
+  buildLogs            BuildLogEntry[]
+  artifacts            BuildArtifact[]
+  scanResults          VulnerabilityScanResult[]
+  activeRuntimes       ApplicationRuntime[]
+  runtimeOperations    RuntimeOperation[]
 
   @@unique([projectId, idempotencyKey])
   @@index([projectId, createdAt])
   @@index([projectId, target, status])
   @@map("deployment_runs")
+}
+
+model TrustedRepository {
+  id              String   @id @default(uuid()) @db.Uuid
+  repoFullName    String   @unique @map("repo_full_name")
+  githubRepoId    String?  @map("github_repo_id")
+  enabled         Boolean  @default(true)
+  notes           String   @default("")
+  createdByUserId String?  @map("created_by_user_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  @@map("trusted_repositories")
+}
+
+model BuildAttempt {
+  id                 String                  @id @default(uuid()) @db.Uuid
+  deploymentRunId    String                  @map("deployment_run_id") @db.Uuid
+  deploymentRun      DeploymentRun           @relation(fields: [deploymentRunId], references: [id], onDelete: Cascade)
+  attemptNumber      Int                     @map("attempt_number")
+  correlationId      String                  @map("correlation_id")
+  status             DeploymentRunStatus
+  jenkinsJobName     String                  @map("jenkins_job_name")
+  jenkinsQueueId     String?                 @map("jenkins_queue_id")
+  jenkinsBuildNumber Int?                    @map("jenkins_build_number")
+  jenkinsBuildUrl    String?                 @map("jenkins_build_url")
+  stagedBuildId      String                  @map("staged_build_id")
+  logCursor          Int                     @default(0) @map("log_cursor")
+  startedAt          DateTime                @default(now()) @map("started_at")
+  finishedAt         DateTime?               @map("finished_at")
+  durationMs         Int?                    @map("duration_ms")
+  failureCode        String?                 @map("failure_code")
+  failureMessage     String?                 @map("failure_message")
+  createdAt          DateTime                @default(now()) @map("created_at")
+  updatedAt          DateTime                @updatedAt @map("updated_at")
+  stages             BuildStage[]
+  logs               BuildLogEntry[]
+  artifacts          BuildArtifact[]
+  scanResults        VulnerabilityScanResult[]
+
+  @@unique([deploymentRunId, attemptNumber])
+  @@index([deploymentRunId, createdAt])
+  @@map("build_attempts")
+}
+
+model BuildStage {
+  id              String           @id @default(uuid()) @db.Uuid
+  deploymentRunId String           @map("deployment_run_id") @db.Uuid
+  deploymentRun   DeploymentRun    @relation(fields: [deploymentRunId], references: [id], onDelete: Cascade)
+  buildAttemptId  String           @map("build_attempt_id") @db.Uuid
+  buildAttempt    BuildAttempt     @relation(fields: [buildAttemptId], references: [id], onDelete: Cascade)
+  stage           BuildStageName
+  orderIndex      Int              @map("order_index")
+  status          BuildStageStatus @default(PENDING)
+  summary         String?
+  startedAt       DateTime?        @map("started_at")
+  finishedAt      DateTime?        @map("finished_at")
+  durationMs      Int?             @map("duration_ms")
+  createdAt       DateTime         @default(now()) @map("created_at")
+  updatedAt       DateTime         @updatedAt @map("updated_at")
+
+  @@unique([buildAttemptId, stage])
+  @@index([deploymentRunId, orderIndex])
+  @@map("build_stages")
+}
+
+model BuildLogEntry {
+  id              String          @id @default(uuid()) @db.Uuid
+  seq             Int             @unique @default(autoincrement())
+  deploymentRunId String          @map("deployment_run_id") @db.Uuid
+  deploymentRun   DeploymentRun   @relation(fields: [deploymentRunId], references: [id], onDelete: Cascade)
+  buildAttemptId  String?         @map("build_attempt_id") @db.Uuid
+  buildAttempt    BuildAttempt?   @relation(fields: [buildAttemptId], references: [id], onDelete: Cascade)
+  stage           BuildStageName?
+  level           BuildLogLevel   @default(INFO)
+  lineNumber      Int             @map("line_number")
+  source          String          @default("JENKINS")
+  message         String
+  createdAt       DateTime        @default(now()) @map("created_at")
+
+  @@index([deploymentRunId, seq])
+  @@index([buildAttemptId, seq])
+  @@map("build_log_entries")
+}
+
+model BuildArtifact {
+  id                   String                    @id @default(uuid()) @db.Uuid
+  projectId            String                    @map("project_id") @db.Uuid
+  project              Project                   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  deploymentRunId      String                    @map("deployment_run_id") @db.Uuid
+  deploymentRun        DeploymentRun             @relation(fields: [deploymentRunId], references: [id], onDelete: Cascade)
+  buildAttemptId       String?                   @map("build_attempt_id") @db.Uuid
+  buildAttempt         BuildAttempt?             @relation(fields: [buildAttemptId], references: [id], onDelete: SetNull)
+  preparedDeploymentId String                    @map("prepared_deployment_id") @db.Uuid
+  githubRepoId         String                    @map("github_repo_id")
+  repoFullName         String                    @map("repo_full_name")
+  commitSha            String                    @map("commit_sha")
+  buildAttemptNumber   Int                       @map("build_attempt_number")
+  framework            AppFramework
+  registryType         String                    @default("LOCAL_REGISTRY") @map("registry_type")
+  imageRepository      String                    @map("image_repository")
+  imageTag             String                    @map("image_tag")
+  imageReference       String                    @map("image_reference")
+  imageDigest          String                    @map("image_digest")
+  localImageId         String?                   @map("local_image_id")
+  archiveChecksum      String?                   @map("archive_checksum")
+  sizeBytes            BigInt                    @map("size_bytes")
+  jenkinsBuildNumber   Int?                      @map("jenkins_build_number")
+  buildDurationMs      Int                       @map("build_duration_ms")
+  smokeTestStatus      String?                   @map("smoke_test_status")
+  smokeTestHttpStatus  Int?                      @map("smoke_test_http_status")
+  smokeTestCheckedAt   DateTime?                 @map("smoke_test_checked_at")
+  smokeTestSummary     String?                   @map("smoke_test_summary")
+  verifiedAt           DateTime                  @map("verified_at")
+  retained             Boolean                   @default(true)
+  createdAt            DateTime                  @default(now()) @map("created_at")
+  scanResults          VulnerabilityScanResult[]
+  activeRuntimes       ApplicationRuntime[]
+  runtimeOperations    RuntimeOperation[]
+  awsPublications      AwsArtifactPublication[]
+
+  @@unique([deploymentRunId, buildAttemptNumber])
+  @@index([projectId, createdAt])
+  @@index([imageDigest])
+  @@map("build_artifacts")
+}
+
+model VulnerabilityScanResult {
+  id                  String                     @id @default(uuid()) @db.Uuid
+  deploymentRunId     String                     @map("deployment_run_id") @db.Uuid
+  deploymentRun       DeploymentRun              @relation(fields: [deploymentRunId], references: [id], onDelete: Cascade)
+  buildAttemptId      String?                    @map("build_attempt_id") @db.Uuid
+  buildAttempt        BuildAttempt?              @relation(fields: [buildAttemptId], references: [id], onDelete: SetNull)
+  artifactId          String?                    @map("artifact_id") @db.Uuid
+  artifact            BuildArtifact?             @relation(fields: [artifactId], references: [id], onDelete: SetNull)
+  scannerName         String                     @default("trivy") @map("scanner_name")
+  scannerVersion      String                     @map("scanner_version")
+  dbUpdatedAt         DateTime?                  @map("db_updated_at")
+  dbFreshness         String?                    @map("db_freshness")
+  scannedAt           DateTime                   @map("scanned_at")
+  criticalCount       Int                        @default(0) @map("critical_count")
+  highCount           Int                        @default(0) @map("high_count")
+  mediumCount         Int                        @default(0) @map("medium_count")
+  lowCount            Int                        @default(0) @map("low_count")
+  unknownCount        Int                        @default(0) @map("unknown_count")
+  policyOutcome       VulnerabilityPolicyOutcome @map("policy_outcome")
+  policySummary       String                     @map("policy_summary")
+  rawFindingsSummary  Json?                      @map("raw_findings_summary")
+  infrastructureError String?                    @map("infrastructure_error")
+  createdAt           DateTime                   @default(now()) @map("created_at")
+
+  @@index([deploymentRunId, createdAt])
+  @@map("vulnerability_scan_results")
 }
 
 model DeploymentEvent {
@@ -314,21 +710,728 @@ model DeploymentEvent {
 }
 
 model DeploymentOutbox {
-  id              String                 @id @default(uuid()) @db.Uuid
-  deploymentRunId String                 @map("deployment_run_id") @db.Uuid
-  deploymentRun   DeploymentRun          @relation(fields: [deploymentRunId], references: [id], onDelete: Cascade)
-  jobId           String                 @unique @map("job_id")
-  jobName         String                 @map("job_name")
-  payload         Json
-  status          DeploymentOutboxStatus @default(PENDING)
-  publishAttempts Int                    @default(0) @map("publish_attempts")
-  lastError       String?                @map("last_error")
-  nextAttemptAt   DateTime               @default(now()) @map("next_attempt_at")
-  publishedAt     DateTime?              @map("published_at")
-  createdAt       DateTime               @default(now()) @map("created_at")
-  updatedAt       DateTime               @updatedAt @map("updated_at")
+  id                 String                 @id @default(uuid()) @db.Uuid
+  deploymentRunId    String?                @map("deployment_run_id") @db.Uuid
+  deploymentRun      DeploymentRun?         @relation(fields: [deploymentRunId], references: [id], onDelete: Cascade)
+  runtimeOperationId String?                @map("runtime_operation_id") @db.Uuid
+  runtimeOperation   RuntimeOperation?      @relation(fields: [runtimeOperationId], references: [id], onDelete: Cascade)
+  infraOperationId   String?                  @map("infra_operation_id") @db.Uuid
+  infraOperation     InfraOperation?          @relation(fields: [infraOperationId], references: [id], onDelete: Cascade)
+  webhookIntentId    String?                  @map("webhook_intent_id") @db.Uuid
+  webhookIntent      WebhookDeploymentIntent? @relation(fields: [webhookIntentId], references: [id], onDelete: Cascade)
+  jobId              String                   @unique @map("job_id")
+  jobName            String                 @map("job_name")
+  payload            Json
+  status             DeploymentOutboxStatus @default(PENDING)
+  publishAttempts    Int                    @default(0) @map("publish_attempts")
+  lastError          String?                @map("last_error")
+  nextAttemptAt      DateTime               @default(now()) @map("next_attempt_at")
+  publishedAt        DateTime?              @map("published_at")
+  createdAt          DateTime               @default(now()) @map("created_at")
+  updatedAt          DateTime               @updatedAt @map("updated_at")
 
   @@index([status, nextAttemptAt])
   @@index([deploymentRunId])
+  @@index([runtimeOperationId])
+  @@index([infraOperationId])
   @@map("deployment_outbox")
+}
+
+model ApplicationRuntime {
+  id                         String                  @id @default(uuid()) @db.Uuid
+  projectId                  String                  @map("project_id") @db.Uuid
+  project                    Project                 @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  target                     DeployTarget            @default(LOCAL)
+  routeHostname              String                  @unique @map("route_hostname")
+  routePort                  Int                     @default(8083) @map("route_port")
+  applicationUrl             String                  @map("application_url")
+  desiredState               RuntimeDesiredState     @default(STOPPED) @map("desired_state")
+  observedState              AppRuntimeState         @default(NOT_DEPLOYED) @map("observed_state")
+  activeDeploymentRunId      String?                 @map("active_deployment_run_id") @db.Uuid
+  activeDeploymentRun        DeploymentRun?          @relation(fields: [activeDeploymentRunId], references: [id], onDelete: SetNull)
+  activeArtifactId           String?                 @map("active_artifact_id") @db.Uuid
+  activeArtifact             BuildArtifact?          @relation(fields: [activeArtifactId], references: [id], onDelete: SetNull)
+  activePreparedDeploymentId String?                 @map("active_prepared_deployment_id") @db.Uuid
+  activeRepoFullName         String?                 @map("active_repo_full_name")
+  activeBranch               String?                 @map("active_branch")
+  activeCommitSha            String?                 @map("active_commit_sha")
+  activeFramework            AppFramework?           @map("active_framework")
+  activeImageDigest          String?                 @map("active_image_digest")
+  activeImageReference       String?                 @map("active_image_reference")
+  activeConfigVersion        Int?                    @map("active_config_version")
+  activeGeneration           Int                     @default(0) @map("active_generation")
+  nextGeneration             Int                     @default(0) @map("next_generation")
+  activeSlot                 RuntimeSlot?            @map("active_slot")
+  servingReleaseId           String?                 @map("serving_release_id") @db.Uuid
+  previousHealthyReleaseId   String?                 @map("previous_healthy_release_id") @db.Uuid
+  candidateSlot              RuntimeSlot?            @map("candidate_slot")
+  candidateGeneration        Int?                    @map("candidate_generation")
+  routeGeneration            Int                     @default(0) @map("route_generation")
+  routeVerifiedAt            DateTime?               @map("route_verified_at")
+  routeObservationStatus     String?                 @map("route_observation_status")
+  autoRecoveryCount          Int                     @default(0) @map("auto_recovery_count")
+  lastRecoveryAt             DateTime?               @map("last_recovery_at")
+  lastRecoveryReason         String?                 @map("last_recovery_reason")
+  lastAttemptOutcome         String?                 @map("last_attempt_outcome")
+  currentContainerId         String?                 @map("current_container_id")
+  currentContainerName       String?                 @map("current_container_name")
+  currentNetworkName         String?                 @map("current_network_name")
+  internalPort               Int?                    @map("internal_port")
+  healthCheckPath            String?                 @map("health_check_path")
+  healthStatus               RuntimeHealthStatus     @default(UNKNOWN) @map("health_status")
+  lastHealthHttpStatus       Int?                    @map("last_health_http_status")
+  lastHealthCheckedAt        DateTime?               @map("last_health_checked_at")
+  lastHealthError            String?                 @map("last_health_error")
+  lastDeployedAt             DateTime?               @map("last_deployed_at")
+  stoppedAt                  DateTime?               @map("stopped_at")
+  removedAt                  DateTime?               @map("removed_at")
+  lastErrorCode              String?                 @map("last_error_code")
+  lastErrorMessage           String?                 @map("last_error_message")
+  infraEnvironmentId         String?                 @map("infra_environment_id") @db.Uuid
+  awsAccountId               String?                 @map("aws_account_id")
+  awsRegion                  String?                 @map("aws_region")
+  ec2InstanceId              String?                 @map("ec2_instance_id")
+  publicIp                   String?                 @map("public_ip")
+  ecrRepositoryUrl           String?                 @map("ecr_repository_url")
+  activeReleaseMarker        String?                 @map("active_release_marker")
+  reachabilityStatus         String?                 @map("reachability_status")
+  reachabilityCheckedAt      DateTime?               @map("reachability_checked_at")
+  reachabilityError          String?                 @map("reachability_error")
+  allowedIngressCidr         String?                 @map("allowed_ingress_cidr")
+  ssmDocumentName            String?                 @map("ssm_document_name")
+  lastCommandId              String?                 @map("last_command_id")
+  createdAt                  DateTime                @default(now()) @map("created_at")
+  updatedAt                  DateTime                @updatedAt @map("updated_at")
+  operations                 RuntimeOperation[]
+  events                     RuntimeOperationEvent[]
+  logs                       RuntimeLogEntry[]
+
+  @@unique([projectId, target])
+  @@index([desiredState, observedState])
+  @@map("application_runtimes")
+}
+
+model RuntimeOperation {
+  id                   String                  @id @default(uuid()) @db.Uuid
+  runtimeId            String                  @map("runtime_id") @db.Uuid
+  runtime              ApplicationRuntime      @relation(fields: [runtimeId], references: [id], onDelete: Cascade)
+  projectId            String                  @map("project_id") @db.Uuid
+  project              Project                 @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  requestedByUserId    String                  @map("requested_by_user_id") @db.Uuid
+  requestedBy          User                    @relation(fields: [requestedByUserId], references: [id], onDelete: Cascade)
+  target               DeployTarget            @default(LOCAL)
+  type                 RuntimeOperationType
+  status               RuntimeOperationStatus  @default(QUEUED)
+  idempotencyKey       String                  @map("idempotency_key")
+  correlationId        String                  @map("correlation_id")
+  preparedDeploymentId String?                 @map("prepared_deployment_id") @db.Uuid
+  deploymentRunId      String?                 @map("deployment_run_id") @db.Uuid
+  deploymentRun        DeploymentRun?          @relation(fields: [deploymentRunId], references: [id], onDelete: SetNull)
+  artifactId           String?                 @map("artifact_id") @db.Uuid
+  artifact             BuildArtifact?          @relation(fields: [artifactId], references: [id], onDelete: SetNull)
+  targetGeneration         Int?                    @map("target_generation")
+  phase                    String?
+  slot                     RuntimeSlot?
+  expectedGeneration       Int?                    @map("expected_generation")
+  sourceReleaseId          String?                 @map("source_release_id") @db.Uuid
+  targetReleaseId          String?                 @map("target_release_id") @db.Uuid
+  reason                   String?
+  triggerSource            DeploymentReleaseSource @default(MANUAL) @map("trigger_source")
+  triggeredByDeliveryId    String?                 @map("triggered_by_delivery_id") @db.Uuid
+  webhookIntentId          String?                 @map("webhook_intent_id") @db.Uuid
+  recoveredByOperationId   String?                 @map("recovered_by_operation_id") @db.Uuid
+  stabilizationPassed      Int                     @default(0) @map("stabilization_passed")
+  stabilizationFailed      Int                     @default(0) @map("stabilization_failed")
+  drainTimedOut            Boolean                 @default(false) @map("drain_timed_out")
+  claimToken               String?                 @map("claim_token")
+  leaseExpiresAt       DateTime?               @map("lease_expires_at")
+  cancelRequestedAt    DateTime?               @map("cancel_requested_at")
+  failureCode              String?                 @map("failure_code")
+  failureMessage           String?                 @map("failure_message")
+  infraEnvironmentId       String?                 @map("infra_environment_id") @db.Uuid
+  ec2InstanceId            String?                 @map("ec2_instance_id")
+  ssmDocumentName          String?                 @map("ssm_document_name")
+  ssmCommandId             String?                 @map("ssm_command_id")
+  ssmInvocationStatus      String?                 @map("ssm_invocation_status")
+  commandDeadlineAt        DateTime?               @map("command_deadline_at")
+  awsArtifactPublicationId String?                 @map("aws_artifact_publication_id") @db.Uuid
+  ssmParameterPaths        Json?                   @map("ssm_parameter_paths")
+  queuedAt                 DateTime                @default(now()) @map("queued_at")
+  startedAt            DateTime?               @map("started_at")
+  finishedAt           DateTime?               @map("finished_at")
+  createdAt            DateTime                @default(now()) @map("created_at")
+  updatedAt            DateTime                @updatedAt @map("updated_at")
+  events               RuntimeOperationEvent[]
+  outboxEntries        DeploymentOutbox[]
+
+  @@unique([projectId, idempotencyKey])
+  @@index([runtimeId, createdAt])
+  @@index([projectId, status])
+  @@map("runtime_operations")
+}
+
+model RuntimeOperationEvent {
+  id                 String                 @id @default(uuid()) @db.Uuid
+  seq                Int                    @unique @default(autoincrement())
+  runtimeId          String                 @map("runtime_id") @db.Uuid
+  runtime            ApplicationRuntime     @relation(fields: [runtimeId], references: [id], onDelete: Cascade)
+  runtimeOperationId String                 @map("runtime_operation_id") @db.Uuid
+  runtimeOperation   RuntimeOperation       @relation(fields: [runtimeOperationId], references: [id], onDelete: Cascade)
+  type               String
+  level              DeploymentEventLevel   @default(INFO)
+  status             RuntimeOperationStatus
+  phase              String?
+  message            String
+  metadata           Json?
+  createdAt          DateTime               @default(now()) @map("created_at")
+
+  @@index([runtimeId, seq])
+  @@index([runtimeOperationId, seq])
+  @@map("runtime_operation_events")
+}
+
+model RuntimeLogEntry {
+  id            String             @id @default(uuid()) @db.Uuid
+  seq           Int                @unique @default(autoincrement())
+  runtimeId     String             @map("runtime_id") @db.Uuid
+  runtime       ApplicationRuntime @relation(fields: [runtimeId], references: [id], onDelete: Cascade)
+  generation    Int
+  containerName String             @map("container_name")
+  stream        String             @default("stdout")
+  lineNumber    Int                @map("line_number")
+  message       String
+  loggedAt      DateTime           @map("logged_at")
+  createdAt     DateTime           @default(now()) @map("created_at")
+
+  @@index([runtimeId, seq])
+  @@index([runtimeId, generation, seq])
+  @@map("runtime_log_entries")
+}
+
+model InfraEnvironment {
+  id                   String                 @id @default(uuid()) @db.Uuid
+  projectId            String                 @unique @map("project_id") @db.Uuid
+  project              Project                @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  provider             InfraProvider          @default(AWS)
+  environmentName      String                 @default("aws-demo") @map("environment_name")
+  stackId              String                 @unique @map("stack_id") @db.Uuid
+  status               InfraEnvironmentStatus @default(NOT_CONFIGURED)
+  accountId            String?                @map("account_id")
+  region               String                 @default("ap-south-1")
+  availabilityZone     String?                @map("availability_zone")
+  desiredConfigVersion Int                    @default(0) @map("desired_config_version")
+  desiredConfig        Json?                  @map("desired_config")
+  backendBucket        String?                @map("backend_bucket")
+  backendKey           String?                @map("backend_key")
+  backendRegion        String?                @map("backend_region")
+  stateLineage         String?                @map("state_lineage")
+  stateSerial          Int?                   @map("state_serial")
+  sourceHash           String?                @map("source_hash")
+  lockfileHash         String?                @map("lockfile_hash")
+  verifiedAccountId    String?                @map("verified_account_id")
+  verifiedRegion       String?                @map("verified_region")
+  verifiedAt           DateTime?              @map("verified_at")
+  observedResources    Json?                  @map("observed_resources")
+  driftDetected        Boolean                @default(false) @map("drift_detected")
+  lastDriftCheckedAt   DateTime?              @map("last_drift_checked_at")
+  lastPlanAt           DateTime?              @map("last_plan_at")
+  lastAppliedAt        DateTime?              @map("last_applied_at")
+  destroyedAt          DateTime?              @map("destroyed_at")
+  lockFencingToken     String?                @map("lock_fencing_token")
+  activeOperationId    String?                @map("active_operation_id") @db.Uuid
+  lastErrorCode        String?                @map("last_error_code")
+  lastErrorMessage     String?                @map("last_error_message")
+  lastResidualReport         Json?                  @map("last_residual_report")
+  cloudwatchMetricsEnabled   Boolean                @default(false) @map("cloudwatch_metrics_enabled")
+  cloudwatchLogsEnabled      Boolean                @default(false) @map("cloudwatch_logs_enabled")
+  cloudwatchLogGroupName     String?                @map("cloudwatch_log_group_name")
+  cloudwatchLogRetentionDays Int?                   @map("cloudwatch_log_retention_days")
+  cloudwatchLastExportSeq    Int                    @default(0) @map("cloudwatch_last_export_seq")
+  cloudwatchLastExportAt     DateTime?              @map("cloudwatch_last_export_at")
+  cloudwatchLastExportError  String?                @map("cloudwatch_last_export_error")
+  cloudwatchMetricsLastAt    DateTime?              @map("cloudwatch_metrics_last_at")
+  cloudwatchMetricsLastError String?                @map("cloudwatch_metrics_last_error")
+  createdAt                  DateTime               @default(now()) @map("created_at")
+  updatedAt            DateTime               @updatedAt @map("updated_at")
+  plans                 InfraPlan[]
+  operations            InfraOperation[]
+  events                InfraOperationEvent[]
+  awsPublications       AwsArtifactPublication[]
+  pendingAwsDeployments PendingAwsDeployment[]
+
+  @@index([status])
+  @@map("infra_environments")
+}
+
+model InfraPlan {
+  id                    String                  @id @default(uuid()) @db.Uuid
+  environmentId         String                  @map("environment_id") @db.Uuid
+  environment           InfraEnvironment        @relation(fields: [environmentId], references: [id], onDelete: Cascade)
+  projectId             String                  @map("project_id") @db.Uuid
+  project               Project                 @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  requestedByUserId     String                  @map("requested_by_user_id") @db.Uuid
+  requestedBy           User                    @relation("InfraPlanRequester", fields: [requestedByUserId], references: [id], onDelete: Cascade)
+  intent                InfraPlanIntent
+  approvalStatus        InfraPlanApprovalStatus @default(PENDING) @map("approval_status")
+  isDestroyPlan         Boolean                 @default(false) @map("is_destroy_plan")
+  accountId             String                  @map("account_id")
+  region                String
+  desiredConfigVersion  Int                     @map("desired_config_version")
+  normalizedInputs      Json                    @map("normalized_inputs")
+  planSha256            String                  @map("plan_sha256")
+  sourceHash            String                  @map("source_hash")
+  lockfileHash          String                  @map("lockfile_hash")
+  terraformVersion      String                  @map("terraform_version")
+  providerVersion       String                  @map("provider_version")
+  stateLineage          String?                 @map("state_lineage")
+  stateSerial           Int?                    @map("state_serial")
+  artifactRelativePath  String                  @map("artifact_relative_path")
+  artifactHmacSha256    String                  @map("artifact_hmac_sha256")
+  artifactSizeBytes     Int                     @map("artifact_size_bytes")
+  changeSummary         Json                    @map("change_summary")
+  riskFlags             Json                    @map("risk_flags")
+  costEstimate          Json                    @map("cost_estimate")
+  hasChanges            Boolean                 @map("has_changes")
+  expiresAt             DateTime                @map("expires_at")
+  approvedByUserId      String?                 @map("approved_by_user_id") @db.Uuid
+  approvedBy            User?                   @relation("InfraPlanApprover", fields: [approvedByUserId], references: [id], onDelete: SetNull)
+  approvedAt            DateTime?               @map("approved_at")
+  approvalNote          String?                 @map("approval_note")
+  rejectedByUserId      String?                 @map("rejected_by_user_id") @db.Uuid
+  rejectedBy            User?                   @relation("InfraPlanRejecter", fields: [rejectedByUserId], references: [id], onDelete: SetNull)
+  rejectedAt            DateTime?               @map("rejected_at")
+  rejectionReason       String?                 @map("rejection_reason")
+  consumedAt            DateTime?               @map("consumed_at")
+  consumedByOperationId String?                 @map("consumed_by_operation_id") @db.Uuid
+  createdAt             DateTime                @default(now()) @map("created_at")
+  updatedAt             DateTime                @updatedAt @map("updated_at")
+  operations            InfraOperation[]
+
+  @@index([environmentId, createdAt])
+  @@index([projectId, approvalStatus])
+  @@map("infra_plans")
+}
+
+model InfraOperation {
+  id                String                 @id @default(uuid()) @db.Uuid
+  environmentId     String                 @map("environment_id") @db.Uuid
+  environment       InfraEnvironment       @relation(fields: [environmentId], references: [id], onDelete: Cascade)
+  projectId         String                 @map("project_id") @db.Uuid
+  project           Project                @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  requestedByUserId String                 @map("requested_by_user_id") @db.Uuid
+  requestedBy       User                   @relation(fields: [requestedByUserId], references: [id], onDelete: Cascade)
+  planId            String?                @map("plan_id") @db.Uuid
+  plan              InfraPlan?             @relation(fields: [planId], references: [id], onDelete: SetNull)
+  type              InfraOperationType
+  status            InfraOperationStatus   @default(QUEUED)
+  idempotencyKey    String                 @map("idempotency_key")
+  correlationId     String                 @map("correlation_id")
+  phase             String?
+  attemptNumber     Int                    @default(1) @map("attempt_number")
+  fencingToken      String                 @map("fencing_token")
+  claimToken        String?                @map("claim_token")
+  leaseExpiresAt    DateTime?              @map("lease_expires_at")
+  heartbeatAt       DateTime?              @map("heartbeat_at")
+  cancelRequestedAt DateTime?              @map("cancel_requested_at")
+  failureCode       String?                @map("failure_code")
+  failureMessage    String?                @map("failure_message")
+  queuedAt          DateTime               @default(now()) @map("queued_at")
+  startedAt         DateTime?              @map("started_at")
+  finishedAt        DateTime?              @map("finished_at")
+  createdAt         DateTime               @default(now()) @map("created_at")
+  updatedAt         DateTime               @updatedAt @map("updated_at")
+  events            InfraOperationEvent[]
+  outboxEntries     DeploymentOutbox[]
+
+  @@unique([projectId, idempotencyKey])
+  @@index([environmentId, createdAt])
+  @@index([projectId, status])
+  @@map("infra_operations")
+}
+
+model InfraOperationEvent {
+  id                String                  @id @default(uuid()) @db.Uuid
+  seq               Int                     @unique @default(autoincrement())
+  environmentId     String                  @map("environment_id") @db.Uuid
+  environment       InfraEnvironment        @relation(fields: [environmentId], references: [id], onDelete: Cascade)
+  operationId       String?                 @map("operation_id") @db.Uuid
+  operation         InfraOperation?         @relation(fields: [operationId], references: [id], onDelete: SetNull)
+  actorUserId       String?                 @map("actor_user_id") @db.Uuid
+  actor             User?                   @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+  type              String
+  level             DeploymentEventLevel    @default(INFO)
+  status            InfraOperationStatus?
+  environmentStatus InfraEnvironmentStatus? @map("environment_status")
+  phase             String?
+  message           String
+  metadata          Json?
+  createdAt         DateTime                @default(now()) @map("created_at")
+
+  @@index([environmentId, seq])
+  @@index([operationId, seq])
+  @@map("infra_operation_events")
+}
+
+model AwsArtifactPublication {
+  id                   String           @id @default(uuid()) @db.Uuid
+  projectId            String           @map("project_id") @db.Uuid
+  project              Project          @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  artifactId           String           @map("artifact_id") @db.Uuid
+  artifact             BuildArtifact    @relation(fields: [artifactId], references: [id], onDelete: Cascade)
+  infraEnvironmentId   String           @map("infra_environment_id") @db.Uuid
+  infraEnvironment     InfraEnvironment @relation(fields: [infraEnvironmentId], references: [id], onDelete: Cascade)
+  sourceRegistry       String           @map("source_registry")
+  sourceImageRef       String           @map("source_image_ref")
+  sourceImageDigest    String           @map("source_image_digest")
+  ecrRegistry          String           @map("ecr_registry")
+  ecrRepositoryName    String           @map("ecr_repository_name")
+  ecrRepositoryUrl     String           @map("ecr_repository_url")
+  destinationTag       String           @map("destination_tag")
+  destinationDigest    String           @map("destination_digest")
+  destinationImageRef  String           @map("destination_image_ref")
+  sourcePlatformDigest String?          @map("source_platform_digest")
+  configDigest         String?          @map("config_digest")
+  architecture         String
+  os                   String
+  mediaType            String           @map("media_type")
+  sizeBytes            BigInt           @map("size_bytes")
+  reusedExisting       Boolean          @default(false) @map("reused_existing")
+  status               String           @default("PUBLISHED")
+  verifiedAt           DateTime         @map("verified_at")
+  createdAt            DateTime         @default(now()) @map("created_at")
+
+  @@unique([infraEnvironmentId, destinationTag])
+  @@index([projectId, artifactId])
+  @@index([destinationDigest])
+  @@map("aws_artifact_publications")
+}
+
+model PendingAwsDeployment {
+  id                        String             @id @default(uuid()) @db.Uuid
+  projectId                 String             @map("project_id") @db.Uuid
+  project                   Project            @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  userId                    String             @map("user_id") @db.Uuid
+  user                      User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  preparedDeploymentId      String             @map("prepared_deployment_id") @db.Uuid
+  preparedDeployment        PreparedDeployment @relation(fields: [preparedDeploymentId], references: [id], onDelete: Cascade)
+  infraEnvironmentId        String             @map("infra_environment_id") @db.Uuid
+  infraEnvironment          InfraEnvironment   @relation(fields: [infraEnvironmentId], references: [id], onDelete: Cascade)
+  linkedInfraPlanId         String?            @map("linked_infra_plan_id") @db.Uuid
+  linkedInfraOperationId    String?            @map("linked_infra_operation_id") @db.Uuid
+  desiredConfigVersion      Int                @map("desired_config_version")
+  snapshotCommitSha         String             @map("snapshot_commit_sha")
+  snapshotConfigVersion     Int                @map("snapshot_config_version")
+  idempotencyKey            String             @map("idempotency_key")
+  status                    String             @default("WAITING_FOR_INFRA")
+  blockedReason             String?            @map("blocked_reason")
+  resumedDeploymentRunId    String?            @map("resumed_deployment_run_id") @db.Uuid
+  resumedRuntimeOperationId String?            @map("resumed_runtime_operation_id") @db.Uuid
+  resumedAt                 DateTime?          @map("resumed_at")
+  createdAt                 DateTime           @default(now()) @map("created_at")
+  updatedAt                 DateTime           @updatedAt @map("updated_at")
+
+  @@unique([projectId, idempotencyKey])
+  @@index([infraEnvironmentId, status])
+  @@index([projectId, status])
+  @@map("pending_aws_deployments")
+}
+
+model DeploymentRelease {
+  id                    String                  @id @default(uuid()) @db.Uuid
+  projectId             String                  @map("project_id") @db.Uuid
+  project               Project                 @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  target                DeployTarget
+  source                DeploymentReleaseSource @default(MANUAL)
+  status                DeploymentReleaseStatus @default(RETAINED)
+  rollbackEligibility   RollbackEligibility     @default(ELIGIBLE) @map("rollback_eligibility")
+  slot                  RuntimeSlot?
+  generation            Int
+  releaseMarker         String                  @map("release_marker")
+  preparedDeploymentId  String?                 @map("prepared_deployment_id") @db.Uuid
+  deploymentRunId       String?                 @map("deployment_run_id") @db.Uuid
+  artifactId            String?                 @map("artifact_id") @db.Uuid
+  runtimeOperationId    String?                 @map("runtime_operation_id") @db.Uuid
+  awsPublicationId      String?                 @map("aws_publication_id") @db.Uuid
+  infraEnvironmentId    String?                 @map("infra_environment_id") @db.Uuid
+  repoFullName          String                  @map("repo_full_name")
+  branch                String
+  commitSha             String                  @map("commit_sha")
+  framework             AppFramework
+  configVersion         Int                     @map("config_version")
+  configSnapshot        Json                    @map("config_snapshot")
+  variableRefs          Json                    @map("variable_refs")
+  imageRepository       String?                 @map("image_repository")
+  imageDigest           String                  @map("image_digest")
+  imageReference        String                  @map("image_reference")
+  containerName         String?                 @map("container_name")
+  internalPort          Int                     @map("internal_port")
+  healthCheckPath       String                  @map("health_check_path")
+  smokeVerified         Boolean                 @default(true) @map("smoke_verified")
+  scanVerified          Boolean                 @default(true) @map("scan_verified")
+  parentReleaseId       String?                 @map("parent_release_id") @db.Uuid
+  recoveredToReleaseId  String?                 @map("recovered_to_release_id") @db.Uuid
+  triggerDeliveryId     String?                 @map("trigger_delivery_id") @db.Uuid
+  webhookIntentId       String?                 @map("webhook_intent_id") @db.Uuid
+  failureClassification String?                 @map("failure_classification")
+  failureReason         String?                 @map("failure_reason")
+  lastHealthHttpStatus  Int?                    @map("last_health_http_status")
+  lastHealthCheckedAt   DateTime?               @map("last_health_checked_at")
+  activatedAt           DateTime?               @map("activated_at")
+  supersededAt          DateTime?               @map("superseded_at")
+  durationMs            Int?                    @map("duration_ms")
+  retiredAt             DateTime?               @map("retired_at")
+  retiredReason         String?                 @map("retired_reason")
+  createdByUserId       String?                 @map("created_by_user_id") @db.Uuid
+  createdAt             DateTime                @default(now()) @map("created_at")
+  updatedAt             DateTime                @updatedAt @map("updated_at")
+
+  @@unique([projectId, target, generation])
+  @@index([projectId, target, createdAt])
+  @@index([projectId, target, status])
+  @@index([artifactId])
+  @@index([imageDigest])
+  @@map("deployment_releases")
+}
+
+model ProjectAutomationRule {
+  id                    String                    @id @default(uuid()) @db.Uuid
+  projectId             String                    @map("project_id") @db.Uuid
+  project               Project                   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  target                DeployTarget
+  enabled               Boolean                   @default(false)
+  paused                Boolean                   @default(false)
+  pauseReason           String?                   @map("pause_reason")
+  pausedAt              DateTime?                 @map("paused_at")
+  repoFullName          String?                   @map("repo_full_name")
+  githubRepoId          String?                   @map("github_repo_id")
+  installationId        String?                   @map("installation_id")
+  branch                String
+  approvedConfigVersion Int?                      @map("approved_config_version")
+  awsOperatorOptIn      Boolean                   @default(false) @map("aws_operator_opt_in")
+  awsOperatorUserId     String?                   @map("aws_operator_user_id") @db.Uuid
+  consentVersion        Int                       @default(1) @map("consent_version")
+  consentedByUserId     String?                   @map("consented_by_user_id") @db.Uuid
+  consentedAt           DateTime?                 @map("consented_at")
+  lastDeliveryId        String?                   @map("last_delivery_id") @db.Uuid
+  lastDeliveryOutcome   String?                   @map("last_delivery_outcome")
+  lastDeliveryReason    String?                   @map("last_delivery_reason")
+  lastDeliveryAt        DateTime?                 @map("last_delivery_at")
+  version               Int                       @default(1)
+  createdAt             DateTime                  @default(now()) @map("created_at")
+  updatedAt             DateTime                  @updatedAt @map("updated_at")
+  intents               WebhookDeploymentIntent[]
+
+  @@unique([projectId, target])
+  @@index([githubRepoId, enabled])
+  @@index([installationId])
+  @@map("project_automation_rules")
+}
+
+model GitHubWebhookDelivery {
+  id             String                    @id @default(uuid()) @db.Uuid
+  provider       String                    @default("github")
+  deliveryGuid   String                    @map("delivery_guid")
+  eventType      String                    @map("event_type")
+  action         String?
+  payloadSha256  String                    @map("payload_sha256")
+  installationId String?                   @map("installation_id")
+  githubRepoId   String?                   @map("github_repo_id")
+  repoFullName   String?                   @map("repo_full_name")
+  ref            String?
+  afterSha       String?                   @map("after_sha")
+  forced         Boolean                   @default(false)
+  outcome        WebhookDeliveryOutcome    @default(ACCEPTED)
+  reason         String?
+  receivedAt     DateTime                  @default(now()) @map("received_at")
+  processedAt    DateTime?                 @map("processed_at")
+  intents        WebhookDeploymentIntent[]
+
+  @@unique([provider, deliveryGuid])
+  @@index([githubRepoId, afterSha])
+  @@index([receivedAt])
+  @@map("github_webhook_deliveries")
+}
+
+model WebhookDeploymentIntent {
+  id                   String                  @id @default(uuid()) @db.Uuid
+  ruleId               String                  @map("rule_id") @db.Uuid
+  rule                 ProjectAutomationRule   @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+  deliveryId           String                  @map("delivery_id") @db.Uuid
+  delivery             GitHubWebhookDelivery   @relation(fields: [deliveryId], references: [id], onDelete: Cascade)
+  projectId            String                  @map("project_id") @db.Uuid
+  project              Project                 @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  target               DeployTarget
+  installationId       String                  @map("installation_id")
+  githubRepoId         String                  @map("github_repo_id")
+  repoFullName         String                  @map("repo_full_name")
+  branch               String
+  commitSha            String                  @map("commit_sha")
+  configVersion        Int                     @map("config_version")
+  contentFingerprint   String                  @map("content_fingerprint")
+  status               AutomationTriggerStatus @default(QUEUED)
+  reason               String?
+  preparedDeploymentId String?                 @map("prepared_deployment_id") @db.Uuid
+  deploymentRunId      String?                 @map("deployment_run_id") @db.Uuid
+  runtimeOperationId   String?                 @map("runtime_operation_id") @db.Uuid
+  releaseId            String?                 @map("release_id") @db.Uuid
+  outboxEntries        DeploymentOutbox[]
+  createdAt            DateTime                @default(now()) @map("created_at")
+  updatedAt            DateTime                @updatedAt @map("updated_at")
+
+  @@unique([ruleId, contentFingerprint])
+  @@index([projectId, target, status])
+  @@index([deliveryId])
+  @@map("webhook_deployment_intents")
+}
+
+enum AuditActorType {
+  USER
+  OPERATOR
+  SYSTEM
+  GITHUB_WEBHOOK
+}
+
+enum AuditDecision {
+  ALLOW
+  DENY
+  SYSTEM
+}
+
+enum AuditOutcome {
+  SUCCEEDED
+  FAILED
+  BLOCKED
+  CANCELLED
+}
+
+enum NotificationSeverity {
+  INFO
+  WARNING
+  CRITICAL
+}
+
+enum NotificationCategory {
+  DEPLOYMENT_FAILED
+  ROLLBACK_RESTORED
+  ROLLBACK_FAILED
+  APP_UNHEALTHY
+  APP_RECOVERED
+  APPROVAL_NEEDED
+  INFRA_FAILED
+  WORKER_OFFLINE
+  MONITORING_ISSUE
+}
+
+enum MetricSource {
+  RUNTIME_RUNNER
+  CLOUDWATCH_EC2
+}
+
+enum MetricScope {
+  CONTAINER
+  EC2_HOST
+}
+
+model AuditLog {
+  id            String         @id @default(uuid()) @db.Uuid
+  seq           Int            @unique @default(autoincrement())
+  occurredAt    DateTime       @default(now()) @map("occurred_at")
+  actorUserId   String?        @map("actor_user_id") @db.Uuid
+  actor         User?          @relation(fields: [actorUserId], references: [id], onDelete: SetNull)
+  actorType     AuditActorType @map("actor_type")
+  actorLabel    String         @map("actor_label")
+  projectId     String?        @map("project_id") @db.Uuid
+  project       Project?       @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  projectName   String?        @map("project_name")
+  target        DeployTarget?
+  environmentId String?        @map("environment_id") @db.Uuid
+  action        String
+  decision      AuditDecision
+  outcome       AuditOutcome
+  reasonCode    String?        @map("reason_code")
+  summary       String
+  correlationId String         @map("correlation_id")
+  metadata      Json?
+
+  @@index([occurredAt])
+  @@index([projectId, occurredAt])
+  @@index([actorUserId, occurredAt])
+  @@index([action, outcome, occurredAt])
+  @@map("audit_logs")
+}
+
+model UserNotification {
+  id                 String               @id @default(uuid()) @db.Uuid
+  userId             String               @map("user_id") @db.Uuid
+  user               User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  projectId          String?              @map("project_id") @db.Uuid
+  project            Project?             @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  deploymentRunId    String?              @map("deployment_run_id") @db.Uuid
+  runtimeOperationId String?              @map("runtime_operation_id") @db.Uuid
+  infraOperationId   String?              @map("infra_operation_id") @db.Uuid
+  severity           NotificationSeverity
+  category           NotificationCategory
+  title              String
+  message            String
+  linkPath           String?              @map("link_path")
+  dedupeKey          String               @map("dedupe_key")
+  readAt             DateTime?            @map("read_at")
+  resolvedAt         DateTime?            @map("resolved_at")
+  createdAt          DateTime             @default(now()) @map("created_at")
+
+  @@unique([userId, dedupeKey])
+  @@index([userId, readAt, createdAt])
+  @@index([createdAt])
+  @@map("user_notifications")
+}
+
+model ProjectMetricSample {
+  id                String       @id @default(uuid()) @db.Uuid
+  projectId         String       @map("project_id") @db.Uuid
+  project           Project      @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  target            DeployTarget
+  source            MetricSource
+  metricScope       MetricScope  @map("metric_scope")
+  generation        Int?
+  slot              RuntimeSlot?
+  releaseMarker     String?      @map("release_marker")
+  cpuPercent        Float?       @map("cpu_percent")
+  memoryUsedBytes   BigInt?      @map("memory_used_bytes")
+  memoryLimitBytes  BigInt?      @map("memory_limit_bytes")
+  networkInBytes    Float?       @map("network_in_bytes")
+  networkOutBytes   Float?       @map("network_out_bytes")
+  healthOk          Boolean?     @map("health_ok")
+  healthHttpStatus  Int?         @map("health_http_status")
+  restartCount      Int?         @map("restart_count")
+  statusCheckFailed Boolean?     @map("status_check_failed")
+  observedAt        DateTime     @map("observed_at")
+  intervalSec       Int          @default(30) @map("interval_sec")
+  createdAt         DateTime     @default(now()) @map("created_at")
+
+  @@index([projectId, target, observedAt])
+  @@index([observedAt])
+  @@map("project_metric_samples")
+}
+
+model ApiRequestMetricBucket {
+  id              String   @id @default(uuid()) @db.Uuid
+  bucketStart     DateTime @map("bucket_start")
+  routeTemplate   String   @map("route_template")
+  statusClass     String   @map("status_class")
+  requestCount    Int      @default(0) @map("request_count")
+  errorCount      Int      @default(0) @map("error_count")
+  le10ms          Int      @default(0) @map("le_10_ms")
+  le25ms          Int      @default(0) @map("le_25_ms")
+  le50ms          Int      @default(0) @map("le_50_ms")
+  le100ms         Int      @default(0) @map("le_100_ms")
+  le250ms         Int      @default(0) @map("le_250_ms")
+  le500ms         Int      @default(0) @map("le_500_ms")
+  le1000ms        Int      @default(0) @map("le_1000_ms")
+  le2500ms        Int      @default(0) @map("le_2500_ms")
+  gt2500ms        Int      @default(0) @map("gt_2500_ms")
+  totalDurationMs BigInt   @default(0) @map("total_duration_ms")
+
+  @@unique([bucketStart, routeTemplate, statusClass])
+  @@index([bucketStart])
+  @@map("api_request_metric_buckets")
 }

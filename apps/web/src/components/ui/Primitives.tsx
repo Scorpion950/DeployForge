@@ -17,13 +17,13 @@ interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const BUTTON_STYLES: Record<ButtonVariant, string> = {
   primary:
-    'bg-accent text-white hover:bg-accent-hover border border-transparent shadow-sm disabled:opacity-60',
+    'bg-accent text-[var(--df-accent-ink)] font-semibold hover:bg-accent-hover border border-transparent shadow-sm disabled:opacity-60',
   secondary:
-    'bg-surface text-ink border border-border hover:bg-surface-muted disabled:opacity-60',
+    'bg-surface-muted text-ink border border-border hover:border-border-strong hover:bg-[var(--df-surface-elevated)] disabled:opacity-60',
   danger:
-    'bg-danger text-white hover:bg-[var(--df-danger-hover)] border border-transparent disabled:opacity-60',
+    'bg-[var(--df-danger-hover)] text-white hover:bg-red-700 border border-transparent disabled:opacity-60',
   ghost:
-    'bg-transparent text-ink-secondary hover:bg-surface-muted hover:text-ink border border-transparent',
+    'bg-transparent text-ink-secondary hover:bg-surface-muted hover:text-ink border border-transparent disabled:opacity-60',
 };
 
 export function Button({
@@ -38,7 +38,36 @@ export function Button({
     <button
       ref={ref}
       type={type}
-      className={`inline-flex items-center justify-center gap-2 rounded-token px-4 py-2 text-sm font-medium transition-[background-color,border-color,transform] duration-150 ease-out active:scale-[0.98] cursor-pointer disabled:cursor-not-allowed disabled:active:scale-100 ${BUTTON_STYLES[variant]} ${className}`}
+      className={`df-pressable inline-flex items-center justify-center gap-2 rounded-token px-4 py-2 text-sm font-medium cursor-pointer disabled:cursor-not-allowed disabled:active:scale-100 ${BUTTON_STYLES[variant]} ${className}`}
+      {...props}
+    >
+      {children}
+    </button>
+  );
+}
+
+interface IconButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  label: string;
+  variant?: ButtonVariant;
+  ref?: Ref<HTMLButtonElement>;
+  children: ReactNode;
+}
+
+export function IconButton({
+  label,
+  variant = 'ghost',
+  className = '',
+  type = 'button',
+  ref,
+  children,
+  ...props
+}: IconButtonProps) {
+  return (
+    <button
+      ref={ref}
+      type={type}
+      aria-label={label}
+      className={`df-pressable inline-flex h-9 w-9 items-center justify-center rounded-token cursor-pointer disabled:cursor-not-allowed disabled:active:scale-100 ${BUTTON_STYLES[variant]} ${className}`}
       {...props}
     >
       {children}
@@ -74,7 +103,7 @@ export function InputField({
         id={fieldId}
         aria-invalid={Boolean(error)}
         aria-describedby={describedBy}
-        className={`block w-full rounded-token border bg-surface px-3 py-2 text-sm text-ink placeholder:text-ink-muted transition-colors ${
+        className={`block w-full rounded-token border bg-surface px-3 py-2 text-sm text-ink placeholder:text-ink-muted transition-colors duration-150 ${
           error ? 'border-danger' : 'border-border hover:border-border-strong'
         } ${className}`}
         {...props}
@@ -124,7 +153,7 @@ export function PasswordField({
           type={visible ? 'text' : 'password'}
           aria-invalid={Boolean(error)}
           aria-describedby={describedBy}
-          className={`block w-full rounded-token border bg-surface py-2 pl-3 pr-20 text-sm text-ink placeholder:text-ink-muted transition-colors ${
+          className={`block w-full rounded-token border bg-surface py-2 pl-3 pr-20 text-sm text-ink placeholder:text-ink-muted transition-colors duration-150 ${
             error ? 'border-danger' : 'border-border hover:border-border-strong'
           } ${className}`}
           {...props}
@@ -134,7 +163,7 @@ export function PasswordField({
           aria-label={visible ? 'Hide password' : 'Show password'}
           aria-pressed={visible}
           onClick={() => setVisible((prev) => !prev)}
-          className="absolute inset-y-1 right-1 inline-flex items-center gap-1 rounded-[calc(var(--df-radius-md)-2px)] px-2.5 text-xs font-medium text-ink-secondary hover:bg-surface-muted hover:text-ink transition-colors cursor-pointer"
+          className="df-pressable absolute inset-y-1 right-1 inline-flex w-[4.5rem] items-center justify-center gap-1 rounded-[calc(var(--df-radius-md)-2px)] px-2 text-xs font-medium text-ink-secondary hover:bg-surface-muted hover:text-ink cursor-pointer"
         >
           {visible ? (
             <svg
@@ -143,7 +172,7 @@ export function PasswordField({
               fill="none"
               stroke="currentColor"
               strokeWidth="1.6"
-              className="h-3.5 w-3.5"
+              className="h-3.5 w-3.5 shrink-0"
             >
               <path
                 strokeLinecap="round"
@@ -158,7 +187,7 @@ export function PasswordField({
               fill="none"
               stroke="currentColor"
               strokeWidth="1.6"
-              className="h-3.5 w-3.5"
+              className="h-3.5 w-3.5 shrink-0"
             >
               <path
                 strokeLinecap="round"
@@ -213,7 +242,7 @@ export function TextareaField({
         id={fieldId}
         aria-invalid={Boolean(error)}
         aria-describedby={describedBy}
-        className={`block w-full rounded-token border bg-surface px-3 py-2 text-sm text-ink placeholder:text-ink-muted transition-colors ${
+        className={`block w-full rounded-token border bg-surface px-3 py-2 text-sm text-ink placeholder:text-ink-muted transition-colors duration-150 ${
           error ? 'border-danger' : 'border-border hover:border-border-strong'
         } ${className}`}
         {...props}
@@ -241,7 +270,7 @@ export function Card({
 }) {
   return (
     <div
-      className={`rounded-token-lg border border-border bg-surface shadow-sm ${className}`}
+      className={`rounded-token-lg border border-border bg-surface shadow-[0_12px_32px_rgba(0,0,0,0.4)] ${className}`}
     >
       {children}
     </div>
@@ -257,13 +286,13 @@ export function Badge({
 }) {
   const styles =
     tone === 'accent'
-      ? 'bg-accent-soft text-accent border-blue-200'
+      ? 'bg-accent-soft text-accent border-[var(--df-accent-border)]'
       : tone === 'success'
-        ? 'bg-[var(--df-success-soft)] text-success border-green-200'
+        ? 'bg-[var(--df-success-soft)] text-success border-[var(--df-success-border)]'
         : tone === 'warning'
-          ? 'bg-[var(--df-warning-soft)] text-warning border-amber-200'
+          ? 'bg-[var(--df-warning-soft)] text-warning border-[var(--df-warning-border)]'
           : tone === 'danger'
-            ? 'bg-[var(--df-danger-soft)] text-danger border-red-200'
+            ? 'bg-[var(--df-danger-soft)] text-danger border-[var(--df-danger-border)]'
             : 'bg-surface-muted text-ink-secondary border-border';
 
   return (
@@ -288,10 +317,10 @@ export function Alert({
 }) {
   const styles =
     tone === 'success'
-      ? 'border-green-200 bg-[var(--df-success-soft)] text-success'
+      ? 'border-[var(--df-success-border)] bg-[var(--df-success-soft)] text-success'
       : tone === 'info'
-        ? 'border-blue-200 bg-accent-soft text-accent'
-        : 'border-red-200 bg-[var(--df-danger-soft)] text-danger';
+        ? 'border-[var(--df-accent-border)] bg-accent-soft text-accent'
+        : 'border-[var(--df-danger-border)] bg-[var(--df-danger-soft)] text-danger';
 
   return (
     <div
@@ -306,5 +335,14 @@ export function Alert({
         {action ? <div className="shrink-0">{action}</div> : null}
       </div>
     </div>
+  );
+}
+
+export function Skeleton({ className = '' }: { className?: string }) {
+  return (
+    <div
+      aria-hidden="true"
+      className={`rounded bg-surface-elevated animate-pulse motion-reduce:animate-none ${className}`}
+    />
   );
 }

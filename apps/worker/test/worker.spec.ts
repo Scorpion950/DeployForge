@@ -8,12 +8,15 @@ import {
   PrismaClient,
 } from '@deployforge/database';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import type { ArtifactRegistry } from '../src/artifact-registry';
 import type { WorkerConfig } from '../src/config';
 import {
   PreflightError,
   type WorkerGitHubClient,
 } from '../src/github-preflight.client';
+import type { BuildProvider } from '../src/jenkins-build.provider';
 import { DeploymentValidationProcessor } from '../src/processor';
+import { createTarGzBuffer } from '../src/tar-archive';
 
 const RUN_DB_TESTS = Boolean(process.env.DATABASE_URL);
 
@@ -38,6 +41,7 @@ function encryptSecretForTest(
 describe.skipIf(!RUN_DB_TESTS)('DeployForge Worker DeploymentValidationProcessor', () => {
   const prisma = new PrismaClient();
   let tempPemPath: string;
+  let tempStagingDir: string;
   let config: WorkerConfig;
   const encryptionKey = Buffer.from(
     '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
@@ -47,6 +51,7 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge Worker DeploymentValidationProcessor
   beforeAll(async () => {
     const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
     tempPemPath = path.join(os.tmpdir(), `df-worker-test-${Date.now()}.pem`);
+    tempStagingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-worker-stage-'));
     fs.writeFileSync(
       tempPemPath,
       privateKey.export({ type: 'pkcs1', format: 'pem' }).toString(),
@@ -63,6 +68,28 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge Worker DeploymentValidationProcessor
       retryDelayMs: 100,
       lockDurationMs: 10000,
       stalledIntervalMs: 2000,
+      preflightTimeoutMs: 10_000,
+      allowedRepos: ['Scorpion950/DeployForge'],
+      jenkinsUrl: 'http://jenkins:8080',
+      jenkinsJobName: 'DeployForge-Application-Build',
+      jenkinsServiceUser: 'deployforge_svc',
+      jenkinsServicePasswordFile: tempPemPath,
+      registryUrl: 'http://registry:5000',
+      registryPublicHost: 'localhost:5050',
+      stagingDir: tempStagingDir,
+      buildTimeoutSec: 30,
+      scanTimeoutSec: 30,
+      smokeRunnerUrl: '',
+      smokeTimeoutMs: 15_000,
+      runtimeRunnerUrl: '',
+      runtimeRunnerTokenFile: '',
+      appGatewayPort: 8083,
+      runtimeHealthTimeoutMs: 10_000,
+      runtimeStopTimeoutSec: 5,
+      maxSourceBytes: 10 * 1024 * 1024,
+      maxImageBytes: 500 * 1024 * 1024,
+      trivyFailOnCritical: true,
+      trivyMaxHigh: -1,
     };
     await prisma.$connect();
   });
@@ -72,9 +99,18 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge Worker DeploymentValidationProcessor
     if (tempPemPath && fs.existsSync(tempPemPath)) {
       fs.unlinkSync(tempPemPath);
     }
+    if (tempStagingDir && fs.existsSync(tempStagingDir)) {
+      fs.rmSync(tempStagingDir, { recursive: true, force: true });
+    }
   });
 
   beforeEach(async () => {
+    await prisma.vulnerabilityScanResult.deleteMany();
+    await prisma.buildArtifact.deleteMany();
+    await prisma.buildLogEntry.deleteMany();
+    await prisma.buildStage.deleteMany();
+    await prisma.buildAttempt.deleteMany();
+    await prisma.trustedRepository.deleteMany();
     await prisma.deploymentOutbox.deleteMany();
     await prisma.deploymentEvent.deleteMany();
     await prisma.deploymentRun.deleteMany();
@@ -94,11 +130,15 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge Worker DeploymentValidationProcessor
     secretKey?: string;
     secretValue?: string;
     installationId?: string | null;
+    repoFullName?: string;
+    autoStartBuild?: boolean;
   }) {
     const commitSha =
       options?.commitSha ?? '1111111111111111111111111111111111111111';
     const secretKey = options?.secretKey ?? 'API_SECRET';
     const secretValue = options?.secretValue ?? 'top-secret-worker-value-999';
+    const repoFullName = options?.repoFullName ?? 'asha-gh/private-service';
+    const autoStartBuild = options?.autoStartBuild ?? false;
 
     const user = await prisma.user.create({
       data: {
@@ -170,7 +210,7 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge Worker DeploymentValidationProcessor
         target: 'LOCAL',
         installationId,
         githubRepoId: '55501',
-        repoFullName: 'asha-gh/private-service',
+        repoFullName,
         branch: 'main',
         commitSha,
         configVersion: 1,
@@ -185,6 +225,8 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge Worker DeploymentValidationProcessor
         preparedDeploymentId: prepared.id,
         requestedByUserId: user.id,
         idempotencyKey: `run-${crypto.randomUUID()}`,
+        correlationId: crypto.randomUUID(),
+        autoStartBuild,
         target: 'LOCAL',
         status: DeploymentRunStatus.QUEUED,
         installationId,
@@ -224,6 +266,7 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge Worker DeploymentValidationProcessor
         verifiedSha = commitSha;
         return { commitSha };
       },
+      downloadCommitTarball: async () => Buffer.alloc(0),
     };
 
     const processor = new DeploymentValidationProcessor({
@@ -299,6 +342,7 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge Worker DeploymentValidationProcessor
         }
         return { commitSha };
       },
+      downloadCommitTarball: async () => Buffer.alloc(0),
     };
 
     const proc1 = new DeploymentValidationProcessor({
@@ -344,6 +388,7 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge Worker DeploymentValidationProcessor
         );
       },
       verifyRepositoryAndCommit: async ({ commitSha }) => ({ commitSha }),
+      downloadCommitTarball: async () => Buffer.alloc(0),
     };
 
     const proc2 = new DeploymentValidationProcessor({
@@ -387,11 +432,13 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge Worker DeploymentValidationProcessor
         });
         return { commitSha };
       },
+      downloadCommitTarball: async () => Buffer.alloc(0),
     };
 
     const fastGitHub: WorkerGitHubClient = {
       createInstallationAccessToken: async () => 'ghs_tok2',
       verifyRepositoryAndCommit: async ({ commitSha }) => ({ commitSha }),
+      downloadCommitTarball: async () => Buffer.alloc(0),
     };
 
     const procSlow = new DeploymentValidationProcessor({
@@ -468,6 +515,7 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge Worker DeploymentValidationProcessor
         });
         return { commitSha };
       },
+      downloadCommitTarball: async () => Buffer.alloc(0),
     };
 
     const proc = new DeploymentValidationProcessor({
@@ -499,5 +547,550 @@ describe.skipIf(!RUN_DB_TESTS)('DeployForge Worker DeploymentValidationProcessor
     });
     expect(finalRun.status).toBe(DeploymentRunStatus.CANCELLED);
     expect(finalRun.readyForBuildAt).toBeNull();
+  });
+
+  it('rejects untrusted repositories from executing builds even when preflight passes', async () => {
+    const { project, prepared, run } = await seedRunFixture({
+      repoFullName: 'untrusted-org/public-repo',
+      autoStartBuild: true,
+    });
+
+    let triggeredJenkins = false;
+    const mockBuildProvider: BuildProvider = {
+      isConfigured: () => true,
+      triggerBuild: async () => {
+        triggeredJenkins = true;
+        return { queueId: '1' };
+      },
+      getQueueItem: async () => ({ state: 'queued' }),
+      findBuildByCorrelationId: async () => null,
+      getBuildInfo: async () => ({ building: false, result: 'SUCCESS', durationMs: 100, url: '' }),
+      getProgressiveLog: async () => ({ text: '', nextOffset: 0, hasMore: false }),
+      fetchArtifactJson: async () => null,
+      cancelQueueItem: async () => undefined,
+      stopBuild: async () => undefined,
+    };
+    const mockRegistry: ArtifactRegistry = {
+      checkHealth: async () => true,
+      verifyManifestAndGetSize: async () => ({
+        imageDigest: 'sha256:abc',
+        configDigest: null,
+        sizeBytes: 100,
+        mediaType: 'application/vnd.oci.image.manifest.v1+json',
+      }),
+    };
+
+    const proc = new DeploymentValidationProcessor({
+      prisma,
+      githubClient: {
+        createInstallationAccessToken: async () => 'ghs_tok',
+        verifyRepositoryAndCommit: async ({ commitSha }) => ({ commitSha }),
+        downloadCommitTarball: async () => Buffer.alloc(0),
+      },
+      buildProvider: mockBuildProvider,
+      artifactRegistry: mockRegistry,
+      buildPollIntervalMs: 50,
+      config,
+    });
+
+    await expect(
+      proc.processRunJob({
+        deploymentRunId: run.id,
+        projectId: project.id,
+        preparedDeploymentId: prepared.id,
+        target: 'LOCAL',
+      }),
+    ).rejects.toThrow(/REPOSITORY_EXECUTION_NOT_AUTHORIZED/);
+
+    expect(triggeredJenkins).toBe(false);
+    const updated = await prisma.deploymentRun.findUniqueOrThrow({ where: { id: run.id } });
+    expect(updated.status).toBe(DeploymentRunStatus.FAILED);
+    expect(updated.failureCode).toBe('REPOSITORY_EXECUTION_NOT_AUTHORIZED');
+  });
+
+  it('executes authorized Jenkins build lifecycle to IMAGE_READY, redacts split secrets, verifies digest, and records Trivy scan', async () => {
+    const splitSecret = 'super-secret-split-token-xyz';
+    const { project, prepared, run } = await seedRunFixture({
+      repoFullName: 'Scorpion950/DeployForge',
+      autoStartBuild: true,
+      secretValue: splitSecret,
+    });
+
+    const sampleTar = createTarGzBuffer([
+      {
+        path: 'Scorpion950-DeployForge-1111111/app/package.json',
+        content: Buffer.from('{"name":"app","scripts":{"start":"node server.js"}}'),
+      },
+      {
+        path: 'Scorpion950-DeployForge-1111111/app/server.js',
+        content: Buffer.from('console.log("ok")'),
+      },
+    ]);
+
+    const digest = 'sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+    let logCall = 0;
+
+    const mockBuildProvider: BuildProvider = {
+      isConfigured: () => true,
+      triggerBuild: async () => ({ queueId: '77' }),
+      getQueueItem: async () => ({
+        state: 'started',
+        buildNumber: 12,
+        buildUrl: 'http://jenkins:8080/job/DeployForge-Application-Build/12/',
+      }),
+      findBuildByCorrelationId: async () => null,
+      getBuildInfo: async () => ({
+        building: logCall < 2,
+        result: logCall < 2 ? null : 'SUCCESS',
+        durationMs: 2450,
+        url: 'http://jenkins:8080/job/DeployForge-Application-Build/12/',
+      }),
+      getProgressiveLog: async () => {
+        logCall += 1;
+        if (logCall === 1) {
+          // Split the secret across chunk 1 and chunk 2!
+          return {
+            text:
+              '[DF_STAGE:DEPENDENCY_INSTALL] npm install done\n[DF_STAGE:IMAGE_GENERATION] leaking=super-secret-',
+            nextOffset: 90,
+            hasMore: true,
+          };
+        }
+        return {
+          text:
+            'split-token-xyz\n[DF_STAGE:VULNERABILITY_SCAN] scanning image\n[DF_STAGE:VULNERABILITY_SCAN] Summary CRITICAL=0 HIGH=1 MEDIUM=0 LOW=2 UNKNOWN=0\n',
+          nextOffset: 240,
+          hasMore: false,
+        };
+      },
+      fetchArtifactJson: async (_job, _num, artifactPath) => {
+        if (artifactPath === 'build-result.json') {
+          return {
+            digest,
+            imageRepository: `df-${project.id}`,
+            imageTag: `run-${run.id.slice(0, 8)}-1111111-a1`,
+            imageReference: `registry:5000/df-${project.id}@${digest}`,
+            buildDurationMs: 2450,
+            trivyVersion: 'Version: 0.60.0',
+            scanCompleted: true,
+            scanError: null,
+          } as never;
+        }
+        if (artifactPath === 'trivy-report.json') {
+          return {
+            Results: [
+              {
+                Target: 'node:24-alpine',
+                Vulnerabilities: [
+                  {
+                    VulnerabilityID: 'CVE-2026-0001',
+                    PkgName: 'openssl',
+                    Severity: 'HIGH',
+                    InstalledVersion: '3.0.0',
+                    FixedVersion: '3.0.1',
+                  },
+                ],
+              },
+            ],
+          } as never;
+        }
+        return null;
+      },
+      cancelQueueItem: async () => undefined,
+      stopBuild: async () => undefined,
+    };
+
+    const mockRegistry: ArtifactRegistry = {
+      checkHealth: async () => true,
+      verifyManifestAndGetSize: async () => ({
+        imageDigest: digest,
+        configDigest: 'sha256:0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff',
+        sizeBytes: 42_000_000,
+        mediaType: 'application/vnd.oci.image.manifest.v1+json',
+      }),
+    };
+
+    const mockSmokeRunner = {
+      checkHealth: async () => true,
+      runSmokeTest: async () => ({
+        passed: true,
+        httpStatus: 200,
+        localImageId: 'sha256:feedface0000111122223333444455556666777788889999aaaabbbbccccdddd',
+        checkedAt: new Date().toISOString(),
+        durationMs: 120,
+        summary: 'Smoke container responded HTTP 200 on / (port 3000) and was removed.',
+      }),
+    };
+
+    const proc = new DeploymentValidationProcessor({
+      prisma,
+      githubClient: {
+        createInstallationAccessToken: async () => 'ghs_tok_build',
+        verifyRepositoryAndCommit: async ({ commitSha }) => ({ commitSha }),
+        downloadCommitTarball: async () => sampleTar,
+      },
+      buildProvider: mockBuildProvider,
+      artifactRegistry: mockRegistry,
+      smokeRunner: mockSmokeRunner,
+      buildPollIntervalMs: 50,
+      config,
+    });
+
+    const result = await proc.processRunJob({
+      deploymentRunId: run.id,
+      projectId: project.id,
+      preparedDeploymentId: prepared.id,
+      target: 'LOCAL',
+    });
+
+    expect(result).toEqual({
+      outcome: 'image_ready',
+      buildAttemptNumber: 1,
+      digest,
+    });
+
+    const finalRun = await prisma.deploymentRun.findUniqueOrThrow({ where: { id: run.id } });
+    expect(finalRun.status).toBe(DeploymentRunStatus.IMAGE_READY);
+    expect(finalRun.jenkinsBuildNumber).toBe(12);
+
+    const logs = await prisma.buildLogEntry.findMany({
+      where: { deploymentRunId: run.id },
+      orderBy: { seq: 'asc' },
+    });
+    expect(logs.length).toBeGreaterThan(2);
+    const combinedLogs = logs.map((l) => l.message).join('\n');
+    expect(combinedLogs).not.toContain(splitSecret);
+    expect(combinedLogs).toContain('[redacted-secret]');
+
+    const artifact = await prisma.buildArtifact.findFirstOrThrow({
+      where: { deploymentRunId: run.id },
+    });
+    expect(artifact.imageDigest).toBe(digest);
+    expect(artifact.localImageId).toBe(
+      'sha256:feedface0000111122223333444455556666777788889999aaaabbbbccccdddd',
+    );
+    expect(artifact.archiveChecksum).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(artifact.smokeTestStatus).toBe('PASSED');
+    expect(artifact.smokeTestHttpStatus).toBe(200);
+    expect(Number(artifact.sizeBytes)).toBe(42_000_000);
+
+    const scan = await prisma.vulnerabilityScanResult.findFirstOrThrow({
+      where: { deploymentRunId: run.id },
+    });
+    expect(scan.policyOutcome).toBe('PASSED');
+    expect(scan.highCount).toBe(1);
+    expect(scan.criticalCount).toBe(0);
+  });
+
+  it('blocks release on Trivy CRITICAL policy violation, distinguishes scanner infra failure, reconciles restarts, and handles running build cancellation', async () => {
+    const sampleTar = createTarGzBuffer([
+      {
+        path: 'Scorpion950-DeployForge-1111111/app/package.json',
+        content: Buffer.from('{"name":"app","scripts":{"start":"node server.js"}}'),
+      },
+      {
+        path: 'Scorpion950-DeployForge-1111111/app/server.js',
+        content: Buffer.from('console.log("ok")'),
+      },
+    ]);
+    const digest = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+
+    // 1. Trivy CRITICAL policy block
+    const f1 = await seedRunFixture({
+      repoFullName: 'Scorpion950/DeployForge',
+      autoStartBuild: true,
+    });
+    const procPolicy = new DeploymentValidationProcessor({
+      prisma,
+      githubClient: {
+        createInstallationAccessToken: async () => 'ghs_tok',
+        verifyRepositoryAndCommit: async ({ commitSha }) => ({ commitSha }),
+        downloadCommitTarball: async () => sampleTar,
+      },
+      buildProvider: {
+        isConfigured: () => true,
+        triggerBuild: async () => ({ queueId: '88' }),
+        getQueueItem: async () => ({ state: 'started', buildNumber: 21 }),
+        findBuildByCorrelationId: async () => null,
+        getBuildInfo: async () => ({ building: false, result: 'SUCCESS', durationMs: 500, url: '' }),
+        getProgressiveLog: async () => ({ text: '[DF_STAGE:VULNERABILITY_SCAN] done\n', nextOffset: 40, hasMore: false }),
+        fetchArtifactJson: async (_j, _n, p) =>
+          p === 'build-result.json'
+            ? ({
+                digest,
+                imageRepository: `df-${f1.project.id}`,
+                imageTag: 't1',
+                imageReference: `registry:5000/df-${f1.project.id}@${digest}`,
+                buildDurationMs: 500,
+                trivyVersion: '0.60.0',
+                scanCompleted: true,
+                scanError: null,
+              } as never)
+            : ({
+                Results: [
+                  {
+                    Vulnerabilities: [
+                      { VulnerabilityID: 'CVE-2026-9999', PkgName: 'lib', Severity: 'CRITICAL' },
+                    ],
+                  },
+                ],
+              } as never),
+        cancelQueueItem: async () => undefined,
+        stopBuild: async () => undefined,
+      },
+      artifactRegistry: {
+        checkHealth: async () => true,
+        verifyManifestAndGetSize: async () => ({
+          imageDigest: digest,
+          configDigest: null,
+          sizeBytes: 1000,
+          mediaType: 'application/vnd.oci.image.manifest.v1+json',
+        }),
+      },
+      buildPollIntervalMs: 50,
+      config,
+    });
+
+    await expect(
+      procPolicy.processRunJob({
+        deploymentRunId: f1.run.id,
+        projectId: f1.project.id,
+        preparedDeploymentId: f1.prepared.id,
+        target: 'LOCAL',
+      }),
+    ).rejects.toThrow(/VULNERABILITY_POLICY_FAILED/);
+
+    const blockedScan = await prisma.vulnerabilityScanResult.findFirstOrThrow({
+      where: { deploymentRunId: f1.run.id },
+    });
+    expect(blockedScan.policyOutcome).toBe('FAILED_POLICY');
+    expect(blockedScan.criticalCount).toBe(1);
+    expect(await prisma.buildArtifact.count({ where: { deploymentRunId: f1.run.id } })).toBe(0);
+
+    // 2. Running build cancellation + Jenkins stopBuild invocation
+    const f2 = await seedRunFixture({
+      repoFullName: 'Scorpion950/DeployForge',
+      autoStartBuild: true,
+    });
+    let stopCalledWith: number | null = null;
+    let enteredPolling!: () => void;
+    const pollingReady = new Promise<void>((resolve) => {
+      enteredPolling = resolve;
+    });
+
+    const procCancel = new DeploymentValidationProcessor({
+      prisma,
+      githubClient: {
+        createInstallationAccessToken: async () => 'ghs_tok',
+        verifyRepositoryAndCommit: async ({ commitSha }) => ({ commitSha }),
+        downloadCommitTarball: async () => sampleTar,
+      },
+      buildProvider: {
+        isConfigured: () => true,
+        triggerBuild: async () => ({ queueId: '99' }),
+        getQueueItem: async () => ({ state: 'started', buildNumber: 33 }),
+        findBuildByCorrelationId: async () => null,
+        getBuildInfo: async () => {
+          enteredPolling();
+          return { building: true, result: null, durationMs: 0, url: '' };
+        },
+        getProgressiveLog: async () => ({ text: '', nextOffset: 0, hasMore: true }),
+        fetchArtifactJson: async () => null,
+        cancelQueueItem: async () => undefined,
+        stopBuild: async (_job, num) => {
+          stopCalledWith = num;
+        },
+      },
+      artifactRegistry: {
+        checkHealth: async () => true,
+        verifyManifestAndGetSize: async () => ({
+          imageDigest: digest,
+          configDigest: null,
+          sizeBytes: 1000,
+          mediaType: 'application/vnd.oci.image.manifest.v1+json',
+        }),
+      },
+      buildPollIntervalMs: 50,
+      config,
+    });
+
+    const runPromise = procCancel.processRunJob({
+      deploymentRunId: f2.run.id,
+      projectId: f2.project.id,
+      preparedDeploymentId: f2.prepared.id,
+      target: 'LOCAL',
+    });
+    await pollingReady;
+
+    await prisma.deploymentRun.update({
+      where: { id: f2.run.id },
+      data: { cancelRequestedAt: new Date() },
+    });
+    const cancelRes = await runPromise;
+    expect(cancelRes).toEqual({ outcome: 'cancelled' });
+    expect(stopCalledWith).toBe(33);
+
+    // 3. Worker restart & Jenkins build reconciliation without duplicate triggerBuild
+    const f3 = await seedRunFixture({
+      repoFullName: 'Scorpion950/DeployForge',
+      autoStartBuild: true,
+    });
+    await prisma.deploymentRun.update({
+      where: { id: f3.run.id },
+      data: {
+        status: DeploymentRunStatus.BUILDING,
+        buildAttemptNumber: 1,
+        leaseExpiresAt: new Date(Date.now() - 1000),
+      },
+    });
+    await prisma.buildAttempt.create({
+      data: {
+        deploymentRunId: f3.run.id,
+        attemptNumber: 1,
+        correlationId: f3.run.correlationId!,
+        status: DeploymentRunStatus.BUILDING,
+        jenkinsJobName: 'DeployForge-Application-Build',
+        stagedBuildId: crypto.randomUUID(),
+      },
+    });
+
+    let triggerCalledOnRecovery = false;
+    const procRecover = new DeploymentValidationProcessor({
+      prisma,
+      githubClient: {
+        createInstallationAccessToken: async () => 'ghs_tok',
+        verifyRepositoryAndCommit: async ({ commitSha }) => ({ commitSha }),
+        downloadCommitTarball: async () => sampleTar,
+      },
+      buildProvider: {
+        isConfigured: () => true,
+        triggerBuild: async () => {
+          triggerCalledOnRecovery = true;
+          return { queueId: '999' };
+        },
+        getQueueItem: async () => ({ state: 'started', buildNumber: 44 }),
+        findBuildByCorrelationId: async () => ({
+          buildNumber: 44,
+          buildUrl: 'http://jenkins:8080/job/DeployForge-Application-Build/44/',
+          building: false,
+          result: 'SUCCESS',
+        }),
+        getBuildInfo: async () => ({ building: false, result: 'SUCCESS', durationMs: 300, url: '' }),
+        getProgressiveLog: async () => ({ text: '[DF_STAGE:IMAGE_GENERATION] ok\n', nextOffset: 30, hasMore: false }),
+        fetchArtifactJson: async (_j, _n, p) =>
+          p === 'build-result.json'
+            ? ({
+                digest,
+                imageRepository: `df-${f3.project.id}`,
+                imageTag: 't3',
+                imageReference: `registry:5000/df-${f3.project.id}@${digest}`,
+                buildDurationMs: 300,
+                trivyVersion: '0.60.0',
+                scanCompleted: true,
+                scanError: null,
+              } as never)
+            : ({ Results: [] } as never),
+        cancelQueueItem: async () => undefined,
+        stopBuild: async () => undefined,
+      },
+      artifactRegistry: {
+        checkHealth: async () => true,
+        verifyManifestAndGetSize: async () => ({
+          imageDigest: digest,
+          configDigest: null,
+          sizeBytes: 1200,
+          mediaType: 'application/vnd.oci.image.manifest.v1+json',
+        }),
+      },
+      buildPollIntervalMs: 50,
+      config,
+    });
+
+    const recoverRes = await procRecover.processRunJob({
+      deploymentRunId: f3.run.id,
+      projectId: f3.project.id,
+      preparedDeploymentId: f3.prepared.id,
+      target: 'LOCAL',
+      action: 'BUILD',
+    });
+    expect(recoverRes).toEqual({
+      outcome: 'image_ready',
+      buildAttemptNumber: 1,
+      digest,
+    });
+    expect(triggerCalledOnRecovery).toBe(false);
+
+    // 4. Failed isolated smoke test blocks IMAGE_READY and creates zero BuildArtifact records
+    const f4 = await seedRunFixture({
+      repoFullName: 'Scorpion950/DeployForge',
+      autoStartBuild: true,
+    });
+    const procSmokeFail = new DeploymentValidationProcessor({
+      prisma,
+      githubClient: {
+        createInstallationAccessToken: async () => 'ghs_tok',
+        verifyRepositoryAndCommit: async ({ commitSha }) => ({ commitSha }),
+        downloadCommitTarball: async () => sampleTar,
+      },
+      buildProvider: {
+        isConfigured: () => true,
+        triggerBuild: async () => ({ queueId: '101' }),
+        getQueueItem: async () => ({ state: 'started', buildNumber: 55 }),
+        findBuildByCorrelationId: async () => null,
+        getBuildInfo: async () => ({ building: false, result: 'SUCCESS', durationMs: 250, url: '' }),
+        getProgressiveLog: async () => ({ text: '[DF_STAGE:IMAGE_GENERATION] ok\n', nextOffset: 30, hasMore: false }),
+        fetchArtifactJson: async (_j, _n, p) =>
+          p === 'build-result.json'
+            ? ({
+                digest,
+                imageRepository: `df-${f4.project.id}`,
+                imageTag: 't4',
+                imageReference: `registry:5000/df-${f4.project.id}@${digest}`,
+                buildDurationMs: 250,
+                trivyVersion: '0.60.0',
+                scanCompleted: true,
+                scanError: null,
+              } as never)
+            : ({ Results: [] } as never),
+        cancelQueueItem: async () => undefined,
+        stopBuild: async () => undefined,
+      },
+      artifactRegistry: {
+        checkHealth: async () => true,
+        verifyManifestAndGetSize: async () => ({
+          imageDigest: digest,
+          configDigest: 'sha256:1234',
+          sizeBytes: 1200,
+          mediaType: 'application/vnd.oci.image.manifest.v1+json',
+        }),
+      },
+      smokeRunner: {
+        checkHealth: async () => true,
+        runSmokeTest: async () => ({
+          passed: false,
+          httpStatus: 500,
+          localImageId: 'sha256:1234',
+          checkedAt: new Date().toISOString(),
+          durationMs: 200,
+          summary: 'HTTP 500 from /',
+          errorMessage: 'Smoke container returned HTTP 500 on health check.',
+        }),
+      },
+      buildPollIntervalMs: 50,
+      config,
+    });
+
+    await expect(
+      procSmokeFail.processRunJob({
+        deploymentRunId: f4.run.id,
+        projectId: f4.project.id,
+        preparedDeploymentId: f4.prepared.id,
+        target: 'LOCAL',
+      }),
+    ).rejects.toThrow(/Smoke container returned HTTP 500/);
+    expect(await prisma.buildArtifact.count({ where: { deploymentRunId: f4.run.id } })).toBe(0);
+    const failedSmokeRun = await prisma.deploymentRun.findUniqueOrThrow({ where: { id: f4.run.id } });
+    expect(failedSmokeRun.status).toBe(DeploymentRunStatus.FAILED);
+    expect(failedSmokeRun.failureCode).toBe('SMOKE_TEST_FAILED');
   });
 });

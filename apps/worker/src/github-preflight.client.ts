@@ -26,6 +26,21 @@ export interface WorkerGitHubClient {
     expectedRepoId: string;
     commitSha: string;
   }): Promise<{ commitSha: string }>;
+
+  getBranchHeadSha?(params: {
+    token: string;
+    owner: string;
+    repo: string;
+    branch: string;
+  }): Promise<string>;
+
+  downloadCommitTarball(params: {
+    token: string;
+    owner: string;
+    repo: string;
+    commitSha: string;
+    maxBytes: number;
+  }): Promise<Buffer>;
 }
 
 function base64UrlEncode(input: string | Buffer): string {
@@ -33,17 +48,19 @@ function base64UrlEncode(input: string | Buffer): string {
 }
 
 export function sanitizeFailureMessage(raw: string): string {
-  // Never expose Bearer/GitHub tokens or PEM headers in stored error messages.
   return raw
     .replace(/gh[pousr]_[A-Za-z0-9_]+/g, '[redacted-token]')
-    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
+    .replace(/github_pat_[A-Za-z0-9_]+/g, '[redacted-token]')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [redacted]')
+    .replace(/Basic\s+[A-Za-z0-9+/=]+/gi, 'Basic [redacted]')
     .replace(/-----BEGIN[^-]+-----[\s\S]*?-----END[^-]+-----/g, '[redacted-key]')
     .slice(0, 400);
 }
 
 export class FetchWorkerGitHubClient implements WorkerGitHubClient {
   private readonly apiBaseUrl = 'https://api.github.com';
-  private readonly requestTimeoutMs = 10_000;
+  private readonly requestTimeoutMs = 15_000;
+  private readonly tarballTimeoutMs = 60_000;
 
   private createAppJwt(appId: string, privateKeyPem: string): string {
     const nowSeconds = Math.floor(Date.now() / 1000);
@@ -89,6 +106,7 @@ export class FetchWorkerGitHubClient implements WorkerGitHubClient {
           },
         }),
       },
+      this.requestTimeoutMs,
     );
 
     if (!response.ok) {
@@ -115,15 +133,19 @@ export class FetchWorkerGitHubClient implements WorkerGitHubClient {
     commitSha: string;
   }): Promise<{ commitSha: string }> {
     const repoPath = `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}`;
-    const repoRes = await this.fetchWithTimeout(`${this.apiBaseUrl}${repoPath}`, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/vnd.github+json',
-        Authorization: `Bearer ${params.token}`,
-        'X-GitHub-Api-Version': '2022-11-28',
-        'User-Agent': 'DeployForge-Worker',
+    const repoRes = await this.fetchWithTimeout(
+      `${this.apiBaseUrl}${repoPath}`,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${params.token}`,
+          'X-GitHub-Api-Version': '2022-11-28',
+          'User-Agent': 'DeployForge-Worker',
+        },
       },
-    });
+      this.requestTimeoutMs,
+    );
 
     if (!repoRes.ok) {
       throw this.classifyGitHubHttpError(repoRes, 'repository');
@@ -149,6 +171,7 @@ export class FetchWorkerGitHubClient implements WorkerGitHubClient {
           'User-Agent': 'DeployForge-Worker',
         },
       },
+      this.requestTimeoutMs,
     );
 
     if (!commitRes.ok) {
@@ -156,7 +179,10 @@ export class FetchWorkerGitHubClient implements WorkerGitHubClient {
     }
 
     const commitData = (await commitRes.json()) as { sha?: string };
-    if (!commitData.sha || commitData.sha.toLowerCase() !== params.commitSha.toLowerCase()) {
+    if (
+      !commitData.sha ||
+      commitData.sha.toLowerCase() !== params.commitSha.toLowerCase()
+    ) {
       throw new PreflightError(
         'GITHUB_COMMIT_MISMATCH',
         'GitHub returned a different commit SHA than expected.',
@@ -167,12 +193,123 @@ export class FetchWorkerGitHubClient implements WorkerGitHubClient {
     return { commitSha: commitData.sha };
   }
 
+  async getBranchHeadSha(params: {
+    token: string;
+    owner: string;
+    repo: string;
+    branch: string;
+  }): Promise<string> {
+    const encodedBranch = params.branch
+      .split('/')
+      .map((s) => encodeURIComponent(s))
+      .join('/');
+    const res = await this.fetchWithTimeout(
+      `${this.apiBaseUrl}/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/branches/${encodedBranch}`,
+      {
+        method: 'GET',
+        headers: {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${params.token}`,
+          'X-GitHub-Api-Version': '2022-11-28',
+          'User-Agent': 'DeployForge-Worker',
+        },
+      },
+      this.requestTimeoutMs,
+    );
+    if (!res.ok) {
+      throw this.classifyGitHubHttpError(res, 'commit');
+    }
+    const data = (await res.json()) as { commit?: { sha?: string } };
+    const sha = data.commit?.sha;
+    if (!sha || !/^[0-9a-f]{40}$/i.test(sha)) {
+      throw new PreflightError(
+        'GITHUB_BRANCH_HEAD_INVALID',
+        'GitHub returned an invalid branch head SHA.',
+        false,
+      );
+    }
+    return sha.toLowerCase();
+  }
+
+  async downloadCommitTarball(params: {
+    token: string;
+    owner: string;
+    repo: string;
+    commitSha: string;
+    maxBytes: number;
+  }): Promise<Buffer> {
+    const url = `${this.apiBaseUrl}/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/tarball/${encodeURIComponent(params.commitSha)}`;
+    const response = await this.fetchWithTimeout(
+      url,
+      {
+        method: 'GET',
+        redirect: 'follow',
+        headers: {
+          Accept: 'application/vnd.github+json',
+          Authorization: `Bearer ${params.token}`,
+          'X-GitHub-Api-Version': '2022-11-28',
+          'User-Agent': 'DeployForge-Worker',
+        },
+      },
+      this.tarballTimeoutMs,
+    );
+
+    if (!response.ok) {
+      throw this.classifyGitHubHttpError(response, 'commit');
+    }
+
+    const contentLengthHeader = response.headers.get('content-length');
+    if (contentLengthHeader) {
+      const len = Number(contentLengthHeader);
+      if (Number.isFinite(len) && len > params.maxBytes) {
+        throw new PreflightError(
+          'SOURCE_SIZE_LIMIT_EXCEEDED',
+          `Repository source archive exceeds maximum allowed size (${params.maxBytes} bytes).`,
+          false,
+        );
+      }
+    }
+
+    if (!response.body) {
+      throw new PreflightError(
+        'GITHUB_TARBALL_EMPTY',
+        'GitHub returned an empty source archive stream.',
+        true,
+      );
+    }
+
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    const reader = response.body.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > params.maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new PreflightError(
+            'SOURCE_SIZE_LIMIT_EXCEEDED',
+            `Repository source archive exceeds maximum allowed size (${params.maxBytes} bytes).`,
+            false,
+          );
+        }
+        chunks.push(Buffer.from(value));
+      }
+    }
+
+    return Buffer.concat(chunks, totalBytes);
+  }
+
   private async fetchWithTimeout(
     url: string,
     init: RequestInit,
+    timeoutMs: number,
   ): Promise<Response> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       return await fetch(url, {
         ...init,
@@ -200,7 +337,7 @@ export class FetchWorkerGitHubClient implements WorkerGitHubClient {
     ) {
       return new PreflightError(
         'GITHUB_RATE_LIMITED',
-        'GitHub API rate limit exceeded during preflight validation.',
+        'GitHub API rate limit exceeded during preflight/source retrieval.',
         true,
       );
     }

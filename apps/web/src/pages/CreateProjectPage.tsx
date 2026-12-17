@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { CreateProjectSchema } from '@deployforge/contracts';
+import { PageHeader } from '../components/PageHeader';
 import {
   Alert,
   Button,
@@ -60,57 +61,59 @@ export function CreateProjectPage() {
   }
 
   return (
-    <div className="mx-auto max-w-2xl px-4 py-8 sm:px-6 sm:py-10">
-      <div className="mb-4">
-        <Link to="/workspace" className="text-sm font-medium text-accent hover:underline">
-          ← Back to workspace
-        </Link>
+    <div className="min-w-0">
+      <PageHeader
+        title="Create project"
+        breadcrumbs={[
+          { label: 'Projects', to: '/workspace' },
+          { label: 'New project' },
+        ]}
+      />
+
+      <div className="px-6 py-6 sm:px-8 lg:px-10">
+        <Card className="max-w-2xl p-6 sm:p-8">
+          <p className="text-sm text-ink-secondary">
+            Create a project to connect a GitHub repository, configure build &amp; runtime settings, and deploy container images.
+          </p>
+
+          <form onSubmit={(event) => void handleSubmit(event)} noValidate className="mt-6 space-y-4">
+            {formError ? <Alert message={formError} /> : null}
+
+            <InputField
+              name="name"
+              label="Project name"
+              type="text"
+              required
+              placeholder="Sample Node Service"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              error={fieldErrors.name}
+            />
+
+            <TextareaField
+              name="description"
+              label="Description"
+              rows={4}
+              placeholder="Describe what this service does or how it will be deployed."
+              value={description}
+              onChange={(event) => setDescription(event.target.value)}
+              error={fieldErrors.description}
+            />
+
+            <div className="flex flex-wrap items-center gap-3 pt-2">
+              <Button type="submit" disabled={createMutation.isPending}>
+                {createMutation.isPending ? 'Creating project...' : 'Create project'}
+              </Button>
+              <Link
+                to="/workspace"
+                className="df-pressable inline-flex items-center justify-center rounded-token border border-border bg-surface-muted px-4 py-2 text-sm font-medium text-ink hover:border-border-strong hover:bg-surface-elevated"
+              >
+                Cancel
+              </Link>
+            </div>
+          </form>
+        </Card>
       </div>
-
-      <Card className="p-6 sm:p-8">
-        <h1 className="text-xl font-bold text-ink">Create project</h1>
-        <p className="mt-1 text-sm text-ink-muted">
-          Register a project record in your workspace. Repository linking and deployments will
-          attach to this project in upcoming bricks.
-        </p>
-
-        <form onSubmit={(event) => void handleSubmit(event)} noValidate className="mt-6 space-y-4">
-          {formError ? <Alert message={formError} /> : null}
-
-          <InputField
-            name="name"
-            label="Project name"
-            type="text"
-            required
-            placeholder="Sample Node Service"
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            error={fieldErrors.name}
-          />
-
-          <TextareaField
-            name="description"
-            label="Description"
-            rows={4}
-            placeholder="Describe what this service does or how it will be deployed."
-            value={description}
-            onChange={(event) => setDescription(event.target.value)}
-            error={fieldErrors.description}
-          />
-
-          <div className="flex flex-wrap items-center gap-3 pt-2">
-            <Button type="submit" disabled={createMutation.isPending}>
-              {createMutation.isPending ? 'Creating project...' : 'Create project'}
-            </Button>
-            <Link
-              to="/workspace"
-              className="inline-flex items-center justify-center rounded-token border border-border bg-surface px-4 py-2 text-sm font-medium text-ink hover:bg-surface-muted"
-            >
-              Cancel
-            </Link>
-          </div>
-        </form>
-      </Card>
     </div>
   );
 }

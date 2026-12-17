@@ -1,13 +1,26 @@
+import * as crypto from 'node:crypto';
+import * as fs from 'node:fs';
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
+  HttpException,
+  HttpStatus,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { z } from 'zod';
 import {
   type ApplicationConfig,
+  AuditActorType,
+  AuditDecision,
+  AuditOutcome,
+  type BuildArtifact,
+  type BuildAttempt,
+  type BuildLogEntry,
+  type BuildStage,
   DeploymentEventLevel,
   DeploymentOutboxStatus,
   DeploymentRunStatus,
@@ -18,10 +31,31 @@ import {
   PreparedDeploymentStatus,
   Prisma,
   type ProjectVariable,
+  Role,
+  RuntimeOperationStatus,
+  type TrustedRepository,
+  type VulnerabilityScanResult,
 } from '@deployforge/database';
+
+const ACTIVE_RUN_DB_STATUSES: DeploymentRunStatus[] = [
+  DeploymentRunStatus.QUEUED,
+  DeploymentRunStatus.VALIDATING,
+  DeploymentRunStatus.BUILD_QUEUED,
+  DeploymentRunStatus.BUILDING,
+  DeploymentRunStatus.SCANNING,
+  DeploymentRunStatus.STARTING,
+  DeploymentRunStatus.HEALTH_CHECKING,
+  DeploymentRunStatus.ROUTING,
+];
 import {
   type ApplicationConfigDto,
+  type BuildArtifactDto,
+  type BuildAttemptDto,
+  type BuildLogEntryDto,
+  type BuildServiceStatusDto,
+  type BuildStageDto,
   type DeployTarget as ContractDeployTarget,
+  DEPLOYMENT_EXECUTE_BUILD_JOB_NAME,
   DEPLOYMENT_RUN_STATUS_LABELS,
   DEPLOYMENT_VALIDATE_JOB_NAME,
   type DeploymentEventDto,
@@ -30,6 +64,7 @@ import {
   type DeploymentRunDetailResponseDto,
   type DeploymentRunDto,
   ENV_VAR_KEY_REGEX,
+  formatStructuredLog,
   type PrepareDeploymentInput,
   type PreparedConfigSnapshotDto,
   type PreparedDeploymentDto,
@@ -37,10 +72,19 @@ import {
   type ProjectConfigWorkspaceDto,
   type ProjectVariableDto,
   type QueueDeploymentInput,
+  redactMetadataJson,
+  redactSensitiveText,
   type RetryDeploymentRunInput,
   type SaveAppConfigInput,
+  type StartBuildInput,
+  type TrustedRepositoryDto,
+  type TrustedRepositoryInput,
   type UpsertVariableInput,
+  type VulnerabilityFindingSummaryDto,
+  type VulnerabilityScanResultDto,
 } from '@deployforge/contracts';
+import { AuditService } from '../audit/audit.service';
+import { loadAppConfig } from '../config/app-config';
 import { CryptoService } from '../crypto/crypto.service';
 import { GitHubService } from '../github/github.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -53,6 +97,8 @@ const UuidSchema = z.string().uuid();
 
 @Injectable()
 export class DeploymentsService {
+  private readonly logger = new Logger(DeploymentsService.name);
+
   constructor(
     @Inject(PrismaService) private readonly prisma: PrismaService,
     @Inject(ProjectsService) private readonly projectsService: ProjectsService,
@@ -60,7 +106,283 @@ export class DeploymentsService {
     @Inject(GitHubService) private readonly githubService: GitHubService,
     @Inject(QueueService) private readonly queueService: QueueService,
     @Inject(OutboxRelayService) private readonly outboxRelay: OutboxRelayService,
+    @Inject(AuditService) private readonly auditService: AuditService,
   ) {}
+
+  private logStructured(params: {
+    deploymentId: string;
+    runId: string;
+    projectId: string;
+    attemptNumber: number;
+    stage: string;
+    severity: 'INFO' | 'WARN' | 'ERROR';
+    message: string;
+    correlationId: string;
+  }): void {
+    const line = JSON.stringify(formatStructuredLog(params));
+    if (params.severity === 'ERROR') {
+      this.logger.error(line);
+    } else if (params.severity === 'WARN') {
+      this.logger.warn(line);
+    } else {
+      this.logger.log(line);
+    }
+  }
+
+  private readJenkinsServicePassword(): string | null {
+    const config = loadAppConfig();
+    try {
+      const value = fs.readFileSync(config.build.jenkinsServicePasswordFile, 'utf8').trim();
+      return value || null;
+    } catch {
+      return null;
+    }
+  }
+
+  private getJenkinsAuthHeader(): string | null {
+    const config = loadAppConfig();
+    const password = this.readJenkinsServicePassword();
+    if (!config.build.jenkinsServiceUser || !password) {
+      return null;
+    }
+    const token = Buffer.from(
+      `${config.build.jenkinsServiceUser}:${password}`,
+      'utf8',
+    ).toString('base64');
+    return `Basic ${token}`;
+  }
+
+  private async bestEffortCancelJenkins(run: DeploymentRun): Promise<void> {
+    const authHeader = this.getJenkinsAuthHeader();
+    if (!authHeader) {
+      return;
+    }
+    const config = loadAppConfig();
+    const baseUrl = config.build.jenkinsUrl;
+    const jobName = run.jenkinsJobName || config.build.jenkinsJobName;
+
+    try {
+      const crumbRes = await fetch(`${baseUrl}/crumbIssuer/api/json`, {
+        headers: { Authorization: authHeader },
+        signal: AbortSignal.timeout(2500),
+      });
+      const headers: Record<string, string> = {
+        Authorization: authHeader,
+      };
+      if (crumbRes.ok) {
+        const crumbData = (await crumbRes.json()) as {
+          crumbRequestField?: string;
+          crumb?: string;
+        };
+        if (crumbData.crumbRequestField && crumbData.crumb) {
+          headers[crumbData.crumbRequestField] = crumbData.crumb;
+        }
+        const setCookie = crumbRes.headers.get('set-cookie');
+        if (setCookie) {
+          headers.Cookie = setCookie.split(';')[0];
+        }
+      }
+
+      if (run.jenkinsBuildNumber && run.jenkinsBuildNumber > 0) {
+        await fetch(
+          `${baseUrl}/job/${encodeURIComponent(jobName)}/${run.jenkinsBuildNumber}/stop`,
+          {
+            method: 'POST',
+            headers,
+            signal: AbortSignal.timeout(3000),
+          },
+        ).catch(() => undefined);
+      } else if (run.jenkinsQueueId) {
+        await fetch(
+          `${baseUrl}/queue/cancelItem?id=${encodeURIComponent(run.jenkinsQueueId)}`,
+          {
+            method: 'POST',
+            headers,
+            signal: AbortSignal.timeout(3000),
+          },
+        ).catch(() => undefined);
+      }
+    } catch {
+      // Best-effort cancellation; worker polling enforces cooperative stop as well
+    }
+  }
+
+  async isRepositoryAuthorizedForBuild(repoFullName: string): Promise<{
+    authorized: boolean;
+    reason: string | null;
+  }> {
+    const normalized = repoFullName.trim().toLowerCase();
+    const config = loadAppConfig();
+
+    const envAllowed = config.build.allowedRepos.some(
+      (entry) => entry.toLowerCase() === normalized,
+    );
+    if (envAllowed) {
+      return { authorized: true, reason: null };
+    }
+
+    const dbEntry = await this.prisma.trustedRepository.findFirst({
+      where: {
+        repoFullName: { equals: repoFullName.trim(), mode: 'insensitive' },
+        enabled: true,
+      },
+    });
+    if (dbEntry) {
+      return { authorized: true, reason: null };
+    }
+
+    return {
+      authorized: false,
+      reason: `Repository "${repoFullName}" is not in the trusted execution allowlist (BUILD_ALLOWED_REPOS or operator policy). Public visibility does not authorize build execution.`,
+    };
+  }
+
+  async getBuildServiceStatus(
+    userId: string,
+    projectId?: string,
+  ): Promise<BuildServiceStatusDto> {
+    const config = loadAppConfig();
+    const authHeader = this.getJenkinsAuthHeader();
+    const jenkinsConfigured = Boolean(config.build.jenkinsUrl && authHeader);
+
+    let jenkinsAvailable = false;
+    let jenkinsMessage = jenkinsConfigured
+      ? 'Jenkins build controller is unavailable.'
+      : 'Jenkins service credentials are not configured on this server.';
+
+    if (jenkinsConfigured && authHeader) {
+      try {
+        const res = await fetch(`${config.build.jenkinsUrl}/api/json`, {
+          headers: { Authorization: authHeader },
+          signal: AbortSignal.timeout(2000),
+        });
+        if (res.ok) {
+          jenkinsAvailable = true;
+          jenkinsMessage = 'Jenkins build controller connected.';
+        } else {
+          jenkinsMessage = `Jenkins controller responded with HTTP ${res.status}.`;
+        }
+      } catch {
+        jenkinsAvailable = false;
+        jenkinsMessage = 'Jenkins build controller is temporarily unreachable.';
+      }
+    }
+
+    let registryAvailable = false;
+    try {
+      const regRes = await fetch(`${config.build.registryUrl}/v2/`, {
+        signal: AbortSignal.timeout(2000),
+      });
+      registryAvailable = regRes.ok;
+    } catch {
+      registryAvailable = false;
+    }
+
+    const dbTrusted = await this.prisma.trustedRepository.findMany({
+      where: { enabled: true },
+      orderBy: { repoFullName: 'asc' },
+      select: { repoFullName: true },
+    });
+    const trustedSet = new Set<string>([
+      ...config.build.allowedRepos,
+      ...dbTrusted.map((r) => r.repoFullName),
+    ]);
+
+    let executionAuthorizedForRepo: boolean | undefined;
+    let executionPolicyReason: string | null | undefined;
+
+    if (projectId) {
+      await this.projectsService.findOneForOwner(userId, projectId);
+      const repo = await this.prisma.projectRepository.findUnique({
+        where: { projectId },
+      });
+      if (repo) {
+        const authCheck = await this.isRepositoryAuthorizedForBuild(repo.fullName);
+        executionAuthorizedForRepo = authCheck.authorized;
+        executionPolicyReason = authCheck.reason;
+      }
+    }
+
+    return {
+      jenkinsConfigured,
+      jenkinsAvailable,
+      jenkinsMessage,
+      registryAvailable,
+      buildkitConfigured: Boolean(config.build.buildkitAddr),
+      executionAuthorizedForRepo,
+      executionPolicyReason,
+      trustedRepositories: Array.from(trustedSet).sort((a, b) => a.localeCompare(b)),
+      appGatewayPort: config.runtime.appGatewayPort,
+    };
+  }
+
+  toTrustedRepositoryDto(record: TrustedRepository): TrustedRepositoryDto {
+    return {
+      id: record.id,
+      repoFullName: record.repoFullName,
+      githubRepoId: record.githubRepoId,
+      enabled: record.enabled,
+      notes: record.notes,
+      createdAt: record.createdAt.toISOString(),
+      updatedAt: record.updatedAt.toISOString(),
+    };
+  }
+
+  async listTrustedRepositories(): Promise<TrustedRepositoryDto[]> {
+    const rows = await this.prisma.trustedRepository.findMany({
+      orderBy: { repoFullName: 'asc' },
+    });
+    return rows.map((row) => this.toTrustedRepositoryDto(row));
+  }
+
+  async addTrustedRepository(
+    userId: string,
+    userRole: string,
+    input: TrustedRepositoryInput,
+  ): Promise<TrustedRepositoryDto> {
+    if (userRole !== Role.ADMINISTRATOR) {
+      throw new ForbiddenException({
+        code: 'ADMINISTRATOR_REQUIRED',
+        message: 'Only platform administrators can modify trusted repository policies.',
+      });
+    }
+    const saved = await this.prisma.trustedRepository.upsert({
+      where: { repoFullName: input.repoFullName },
+      create: {
+        repoFullName: input.repoFullName,
+        enabled: true,
+        notes: input.notes ?? '',
+        createdByUserId: userId,
+      },
+      update: {
+        enabled: true,
+        notes: input.notes ?? '',
+      },
+    });
+    return this.toTrustedRepositoryDto(saved);
+  }
+
+  async removeTrustedRepository(userRole: string, id: string): Promise<void> {
+    if (userRole !== Role.ADMINISTRATOR) {
+      throw new ForbiddenException({
+        code: 'ADMINISTRATOR_REQUIRED',
+        message: 'Only platform administrators can modify trusted repository policies.',
+      });
+    }
+    if (!UuidSchema.safeParse(id).success) {
+      throw new NotFoundException({
+        code: 'TRUSTED_REPOSITORY_NOT_FOUND',
+        message: 'Trusted repository entry not found.',
+      });
+    }
+    const deleted = await this.prisma.trustedRepository.deleteMany({ where: { id } });
+    if (deleted.count === 0) {
+      throw new NotFoundException({
+        code: 'TRUSTED_REPOSITORY_NOT_FOUND',
+        message: 'Trusted repository entry not found.',
+      });
+    }
+  }
 
   toAppConfigDto(config: ApplicationConfig): ApplicationConfigDto {
     return {
@@ -111,12 +433,134 @@ export class DeploymentsService {
     };
   }
 
-  toDeploymentRunDto(record: DeploymentRun): DeploymentRunDto {
+  toBuildAttemptDto(attempt: BuildAttempt): BuildAttemptDto {
+    return {
+      id: attempt.id,
+      deploymentRunId: attempt.deploymentRunId,
+      attemptNumber: attempt.attemptNumber,
+      correlationId: attempt.correlationId,
+      status: attempt.status,
+      jenkinsJobName: attempt.jenkinsJobName,
+      jenkinsQueueId: attempt.jenkinsQueueId,
+      jenkinsBuildNumber: attempt.jenkinsBuildNumber,
+      jenkinsBuildUrl: attempt.jenkinsBuildUrl,
+      stagedBuildId: attempt.stagedBuildId,
+      startedAt: attempt.startedAt.toISOString(),
+      finishedAt: attempt.finishedAt?.toISOString() ?? null,
+      durationMs: attempt.durationMs,
+      failureCode: attempt.failureCode,
+      failureMessage: attempt.failureMessage
+        ? redactSensitiveText(attempt.failureMessage)
+        : null,
+    };
+  }
+
+  toBuildStageDto(stage: BuildStage): BuildStageDto {
+    return {
+      id: stage.id,
+      deploymentRunId: stage.deploymentRunId,
+      buildAttemptId: stage.buildAttemptId,
+      stage: stage.stage,
+      orderIndex: stage.orderIndex,
+      status: stage.status,
+      summary: stage.summary ? redactSensitiveText(stage.summary) : null,
+      startedAt: stage.startedAt?.toISOString() ?? null,
+      finishedAt: stage.finishedAt?.toISOString() ?? null,
+      durationMs: stage.durationMs,
+    };
+  }
+
+  toBuildLogEntryDto(log: BuildLogEntry): BuildLogEntryDto {
+    return {
+      id: log.id,
+      seq: log.seq,
+      deploymentRunId: log.deploymentRunId,
+      buildAttemptId: log.buildAttemptId,
+      stage: log.stage,
+      level: log.level,
+      lineNumber: log.lineNumber,
+      source: log.source,
+      message: redactSensitiveText(log.message),
+      createdAt: log.createdAt.toISOString(),
+    };
+  }
+
+  toBuildArtifactDto(artifact: BuildArtifact): BuildArtifactDto {
+    return {
+      id: artifact.id,
+      projectId: artifact.projectId,
+      deploymentRunId: artifact.deploymentRunId,
+      buildAttemptId: artifact.buildAttemptId,
+      preparedDeploymentId: artifact.preparedDeploymentId,
+      githubRepoId: artifact.githubRepoId,
+      repoFullName: artifact.repoFullName,
+      commitSha: artifact.commitSha,
+      buildAttemptNumber: artifact.buildAttemptNumber,
+      framework: artifact.framework,
+      registryType: artifact.registryType,
+      imageRepository: artifact.imageRepository,
+      imageTag: artifact.imageTag,
+      imageReference: artifact.imageReference,
+      imageDigest: artifact.imageDigest,
+      localImageId: artifact.localImageId,
+      archiveChecksum: artifact.archiveChecksum,
+      sizeBytes: Number(artifact.sizeBytes),
+      jenkinsBuildNumber: artifact.jenkinsBuildNumber,
+      buildDurationMs: artifact.buildDurationMs,
+      smokeTestStatus: (artifact.smokeTestStatus as 'PASSED' | 'FAILED' | 'SKIPPED' | null) ?? null,
+      smokeTestHttpStatus: artifact.smokeTestHttpStatus,
+      smokeTestCheckedAt: artifact.smokeTestCheckedAt
+        ? artifact.smokeTestCheckedAt.toISOString()
+        : null,
+      smokeTestSummary: artifact.smokeTestSummary,
+      verifiedAt: artifact.verifiedAt.toISOString(),
+      retained: artifact.retained,
+      createdAt: artifact.createdAt.toISOString(),
+    };
+  }
+
+  toVulnerabilityScanResultDto(
+    scan: VulnerabilityScanResult,
+  ): VulnerabilityScanResultDto {
+    const rawFindings = Array.isArray(scan.rawFindingsSummary)
+      ? (scan.rawFindingsSummary as unknown as VulnerabilityFindingSummaryDto[])
+      : [];
+    return {
+      id: scan.id,
+      deploymentRunId: scan.deploymentRunId,
+      buildAttemptId: scan.buildAttemptId,
+      artifactId: scan.artifactId,
+      scannerName: scan.scannerName,
+      scannerVersion: scan.scannerVersion,
+      dbUpdatedAt: scan.dbUpdatedAt ? scan.dbUpdatedAt.toISOString() : null,
+      dbFreshness: scan.dbFreshness,
+      scannedAt: scan.scannedAt.toISOString(),
+      criticalCount: scan.criticalCount,
+      highCount: scan.highCount,
+      mediumCount: scan.mediumCount,
+      lowCount: scan.lowCount,
+      unknownCount: scan.unknownCount,
+      policyOutcome: scan.policyOutcome,
+      policySummary: scan.policySummary,
+      findings: rawFindings,
+      infrastructureError: scan.infrastructureError,
+      createdAt: scan.createdAt.toISOString(),
+    };
+  }
+
+  toDeploymentRunDto(
+    record: DeploymentRun,
+    latestArtifact?: BuildArtifact | null,
+    latestScan?: VulnerabilityScanResult | null,
+  ): DeploymentRunDto {
     return {
       id: record.id,
       projectId: record.projectId,
       preparedDeploymentId: record.preparedDeploymentId,
       retryOfRunId: record.retryOfRunId,
+      correlationId: record.correlationId,
+      autoStartBuild: record.autoStartBuild,
+      deployAfterBuild: record.deployAfterBuild,
       target: record.target,
       status: record.status,
       githubRepoId: record.githubRepoId,
@@ -127,20 +571,39 @@ export class DeploymentsService {
       configSnapshot: record.configSnapshot as unknown as PreparedConfigSnapshotDto,
       variableRefs: record.variableRefs as unknown as PreparedVariableRefDto[],
       attemptNumber: record.attemptNumber,
+      buildAttemptNumber: record.buildAttemptNumber,
       maxAttempts: record.maxAttempts,
       cancelRequestedAt: record.cancelRequestedAt?.toISOString() ?? null,
       failureCode: record.failureCode,
-      failureMessage: record.failureMessage,
+      failureMessage: record.failureMessage
+        ? redactSensitiveText(record.failureMessage)
+        : null,
       failureRetryable: record.failureRetryable,
       handoffSummary:
         (record.handoffSummary as unknown as DeploymentHandoffSummaryDto | null) ?? null,
+      jenkinsJobName: record.jenkinsJobName,
+      jenkinsQueueId: record.jenkinsQueueId,
+      jenkinsBuildNumber: record.jenkinsBuildNumber,
+      jenkinsBuildUrl: record.jenkinsBuildUrl,
       queuedAt: record.queuedAt.toISOString(),
       startedAt: record.startedAt?.toISOString() ?? null,
       readyForBuildAt: record.readyForBuildAt?.toISOString() ?? null,
+      buildStartedAt: record.buildStartedAt?.toISOString() ?? null,
+      buildFinishedAt: record.buildFinishedAt?.toISOString() ?? null,
+      imageReadyAt: record.imageReadyAt?.toISOString() ?? null,
+      deployStartedAt: record.deployStartedAt?.toISOString() ?? null,
+      runningAt: record.runningAt?.toISOString() ?? null,
+      timedOutAt: record.timedOutAt?.toISOString() ?? null,
       finishedAt: record.finishedAt?.toISOString() ?? null,
       cancelledAt: record.cancelledAt?.toISOString() ?? null,
       createdAt: record.createdAt.toISOString(),
       updatedAt: record.updatedAt.toISOString(),
+      ...(latestArtifact !== undefined
+        ? { latestArtifact: latestArtifact ? this.toBuildArtifactDto(latestArtifact) : null }
+        : {}),
+      ...(latestScan !== undefined
+        ? { latestScan: latestScan ? this.toVulnerabilityScanResultDto(latestScan) : null }
+        : {}),
     };
   }
 
@@ -153,8 +616,10 @@ export class DeploymentsService {
       level: event.level,
       status: event.status,
       attemptNumber: event.attemptNumber,
-      message: event.message,
-      metadata: (event.metadata as Record<string, unknown> | null) ?? null,
+      message: redactSensitiveText(event.message),
+      metadata: event.metadata
+        ? (redactMetadataJson(event.metadata) as Record<string, unknown>)
+        : null,
       createdAt: event.createdAt.toISOString(),
     };
   }
@@ -251,6 +716,15 @@ export class DeploymentsService {
       },
     });
 
+    await this.prisma.projectAutomationRule.updateMany({
+      where: { projectId, target: input.target as DeployTarget, enabled: true },
+      data: {
+        paused: true,
+        pausedAt: new Date(),
+        pauseReason: `Configuration changed to v${saved.version}; review and resume push automation.`,
+      },
+    });
+
     return this.toAppConfigDto(saved);
   }
 
@@ -322,6 +796,29 @@ export class DeploymentsService {
       return record;
     });
 
+    await this.prisma.projectAutomationRule.updateMany({
+      where: { projectId, target: input.target as DeployTarget, enabled: true },
+      data: {
+        paused: true,
+        pausedAt: new Date(),
+        pauseReason: `Environment variable "${input.key}" changed; review and resume push automation.`,
+      },
+    });
+
+    await this.auditService.record({
+      actorUserId: userId,
+      actorType: AuditActorType.USER,
+      actorLabel: 'owner',
+      projectId,
+      target: input.target as DeployTarget,
+      action: 'VARIABLE_UPSERTED',
+      decision: AuditDecision.ALLOW,
+      outcome: AuditOutcome.SUCCEEDED,
+      summary: `Saved ${input.target} ${input.isSecret ? 'secret' : 'plain'} variable key ${input.key} (v${saved.version}).`,
+      correlationId: saved.id,
+      metadata: { key: input.key, isSecret: input.isSecret, version: saved.version },
+    });
+
     return this.toVariableDto(saved);
   }
 
@@ -354,6 +851,15 @@ export class DeploymentsService {
         message: 'Environment variable not found.',
       });
     }
+
+    await this.prisma.projectAutomationRule.updateMany({
+      where: { projectId, target: target as DeployTarget, enabled: true },
+      data: {
+        paused: true,
+        pausedAt: new Date(),
+        pauseReason: `Environment variable "${key}" deleted; review and resume push automation.`,
+      },
+    });
   }
 
   async prepareDeployment(
@@ -530,9 +1036,164 @@ export class DeploymentsService {
       prepared,
       installationId: resolvedInstallationId,
       idempotencyKey: input.idempotencyKey,
+      autoStartBuild: input.autoStartBuild ?? true,
+      deployAfterBuild: input.deployAfterBuild ?? false,
       retryOfRunId: null,
       initialEventMessage: `Queued ${prepared.target} run from prepared snapshot ${prepared.id.slice(0, 8)} (${prepared.repoFullName} @ ${prepared.commitSha.slice(0, 7)}).`,
     });
+  }
+
+  async startBuild(
+    userId: string,
+    projectId: string,
+    runId: string,
+    _input?: StartBuildInput,
+  ): Promise<DeploymentRunDetailResponseDto> {
+    const existing = await this.findRunForOwner(userId, projectId, runId);
+
+    if (
+      existing.status === DeploymentRunStatus.BUILD_QUEUED ||
+      existing.status === DeploymentRunStatus.BUILDING ||
+      existing.status === DeploymentRunStatus.SCANNING ||
+      existing.status === DeploymentRunStatus.STARTING ||
+      existing.status === DeploymentRunStatus.HEALTH_CHECKING ||
+      existing.status === DeploymentRunStatus.ROUTING
+    ) {
+      return this.getRunDetail(userId, projectId, runId);
+    }
+
+    if (existing.status !== DeploymentRunStatus.READY_FOR_BUILD) {
+      throw new ConflictException({
+        code: 'RUN_NOT_BUILD_ELIGIBLE',
+        message: `Run in status "${DEPLOYMENT_RUN_STATUS_LABELS[existing.status]}" cannot start a build. Only Ready for build runs can be started manually.`,
+      });
+    }
+
+    const authCheck = await this.isRepositoryAuthorizedForBuild(existing.repoFullName);
+    if (!authCheck.authorized) {
+      throw new ForbiddenException({
+        code: 'REPOSITORY_EXECUTION_NOT_AUTHORIZED',
+        message: authCheck.reason!,
+      });
+    }
+
+    const correlationId = existing.correlationId || crypto.randomUUID();
+    const nextBuildAttempt = existing.buildAttemptNumber + 1;
+
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        const activeRun = await tx.deploymentRun.findFirst({
+          where: {
+            projectId,
+            target: existing.target,
+            id: { not: existing.id },
+            status: {
+              in: ACTIVE_RUN_DB_STATUSES,
+            },
+          },
+        });
+
+        if (activeRun) {
+          throw new ConflictException({
+            code: 'ACTIVE_DEPLOYMENT_RUN_EXISTS',
+            message: `An active ${existing.target} run (${activeRun.id.slice(0, 8)}, ${DEPLOYMENT_RUN_STATUS_LABELS[activeRun.status]}) is already active for this project.`,
+            details: {
+              activeRunId: activeRun.id,
+              target: activeRun.target,
+              status: activeRun.status,
+            },
+          });
+        }
+
+        const now = new Date();
+        const updated = await tx.deploymentRun.updateMany({
+          where: {
+            id: existing.id,
+            status: DeploymentRunStatus.READY_FOR_BUILD,
+          },
+          data: {
+            status: DeploymentRunStatus.BUILD_QUEUED,
+            correlationId,
+            autoStartBuild: true,
+            buildAttemptNumber: nextBuildAttempt,
+            buildStartedAt: existing.buildStartedAt ?? now,
+            finishedAt: null,
+            failureCode: null,
+            failureMessage: null,
+            failureRetryable: null,
+            claimToken: null,
+            leaseExpiresAt: null,
+          },
+        });
+
+        if (updated.count !== 1) {
+          throw new ConflictException({
+            code: 'RUN_NOT_BUILD_ELIGIBLE',
+            message: 'Run state changed before build could be queued.',
+          });
+        }
+
+        await tx.deploymentEvent.create({
+          data: {
+            deploymentRunId: existing.id,
+            type: 'BUILD_QUEUED',
+            level: DeploymentEventLevel.INFO,
+            status: DeploymentRunStatus.BUILD_QUEUED,
+            attemptNumber: nextBuildAttempt,
+            message: `Queued Jenkins application build (build attempt ${nextBuildAttempt}) for ${existing.repoFullName} @ ${existing.commitSha.slice(0, 7)}.`,
+            metadata: {
+              correlationId,
+              buildAttemptNumber: nextBuildAttempt,
+            },
+          },
+        });
+
+        const payload: DeploymentJobPayload = {
+          deploymentRunId: existing.id,
+          projectId,
+          preparedDeploymentId: existing.preparedDeploymentId,
+          target: existing.target,
+          action: 'BUILD',
+        };
+
+        await tx.deploymentOutbox.create({
+          data: {
+            deploymentRunId: existing.id,
+            jobId: `build-${existing.id}-${nextBuildAttempt}`,
+            jobName: DEPLOYMENT_EXECUTE_BUILD_JOB_NAME,
+            payload: payload as unknown as Prisma.InputJsonValue,
+            status: DeploymentOutboxStatus.PENDING,
+          },
+        });
+      });
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        throw new ConflictException({
+          code: 'ACTIVE_DEPLOYMENT_RUN_EXISTS',
+          message: `Another ${existing.target} run is currently active for this project.`,
+        });
+      }
+      throw error;
+    }
+
+    this.logStructured({
+      deploymentId: existing.preparedDeploymentId,
+      runId: existing.id,
+      projectId,
+      attemptNumber: nextBuildAttempt,
+      stage: 'BUILD_QUEUED',
+      severity: 'INFO',
+      message: `Build queued manually from READY_FOR_BUILD.`,
+      correlationId,
+    });
+
+    await this.outboxRelay.publishRunNow(existing.id).catch(() => false);
+    await this.queueService.publishRunEventHint(existing.id).catch(() => undefined);
+
+    return this.getRunDetail(userId, projectId, runId);
   }
 
   async retryRun(
@@ -545,7 +1206,8 @@ export class DeploymentsService {
 
     if (
       sourceRun.status !== DeploymentRunStatus.FAILED &&
-      sourceRun.status !== DeploymentRunStatus.CANCELLED
+      sourceRun.status !== DeploymentRunStatus.CANCELLED &&
+      sourceRun.status !== DeploymentRunStatus.TIMED_OUT
     ) {
       throw new ConflictException({
         code: 'RUN_NOT_RETRYABLE',
@@ -584,6 +1246,8 @@ export class DeploymentsService {
       prepared,
       installationId: resolvedInstallationId,
       idempotencyKey: input.idempotencyKey,
+      autoStartBuild: sourceRun.autoStartBuild,
+      deployAfterBuild: sourceRun.deployAfterBuild,
       retryOfRunId: sourceRun.id,
       initialEventMessage: `Queued retry of run ${sourceRun.id.slice(0, 8)} using immutable snapshot ${prepared.id.slice(0, 8)} (${prepared.commitSha.slice(0, 7)}).`,
     });
@@ -595,6 +1259,8 @@ export class DeploymentsService {
     prepared: PreparedDeployment;
     installationId: string | null;
     idempotencyKey: string;
+    autoStartBuild: boolean;
+    deployAfterBuild?: boolean;
     retryOfRunId: string | null;
     initialEventMessage: string;
   }): Promise<DeploymentRunDto> {
@@ -604,10 +1270,13 @@ export class DeploymentsService {
       prepared,
       installationId,
       idempotencyKey,
+      autoStartBuild,
+      deployAfterBuild = false,
       retryOfRunId,
       initialEventMessage,
     } = params;
 
+    const correlationId = crypto.randomUUID();
     let createdOrExisting: { run: DeploymentRun; created: boolean };
 
     try {
@@ -640,13 +1309,12 @@ export class DeploymentsService {
             projectId,
             target: prepared.target,
             status: {
-              in: [DeploymentRunStatus.QUEUED, DeploymentRunStatus.VALIDATING],
+              in: ACTIVE_RUN_DB_STATUSES,
             },
           },
         });
 
         if (activeRun) {
-          // Re-check idempotency in case a concurrent duplicate committed after our initial lookup
           if (activeRun.idempotencyKey === idempotencyKey) {
             if (
               activeRun.preparedDeploymentId !== prepared.id ||
@@ -672,6 +1340,52 @@ export class DeploymentsService {
           });
         }
 
+        const quotas = loadAppConfig().quotas;
+        const [ownerActiveCount, ownerQueuedCount, platformActiveCount] = await Promise.all([
+          tx.deploymentRun.count({
+            where: {
+              requestedByUserId: userId,
+              status: { in: ACTIVE_RUN_DB_STATUSES },
+            },
+          }),
+          tx.deploymentRun.count({
+            where: {
+              requestedByUserId: userId,
+              status: DeploymentRunStatus.QUEUED,
+            },
+          }),
+          tx.deploymentRun.count({
+            where: {
+              status: { in: ACTIVE_RUN_DB_STATUSES },
+            },
+          }),
+        ]);
+
+        if (
+          ownerActiveCount >= quotas.ownerMaxConcurrentRuns ||
+          ownerQueuedCount >= quotas.ownerMaxQueuedRuns ||
+          platformActiveCount >= quotas.platformMaxConcurrentRuns
+        ) {
+          throw new HttpException(
+            {
+              code: 'CONCURRENCY_QUOTA_EXCEEDED',
+              message:
+                ownerActiveCount >= quotas.ownerMaxConcurrentRuns
+                  ? `You already have ${ownerActiveCount} active deployment runs (owner limit ${quotas.ownerMaxConcurrentRuns}). Wait for one to finish.`
+                  : ownerQueuedCount >= quotas.ownerMaxQueuedRuns
+                    ? `You already have ${ownerQueuedCount} queued runs (owner limit ${quotas.ownerMaxQueuedRuns}).`
+                    : `Platform concurrency capacity (${quotas.platformMaxConcurrentRuns} active runs) is currently full. Retry shortly.`,
+              details: {
+                ownerActiveCount,
+                ownerMaxConcurrentRuns: quotas.ownerMaxConcurrentRuns,
+                platformActiveCount,
+                platformMaxConcurrentRuns: quotas.platformMaxConcurrentRuns,
+              },
+            },
+            HttpStatus.TOO_MANY_REQUESTS,
+          );
+        }
+
         const run = await tx.deploymentRun.create({
           data: {
             projectId,
@@ -679,6 +1393,9 @@ export class DeploymentsService {
             requestedByUserId: userId,
             retryOfRunId,
             idempotencyKey,
+            correlationId,
+            autoStartBuild,
+            deployAfterBuild,
             target: prepared.target,
             status: DeploymentRunStatus.QUEUED,
             installationId,
@@ -705,6 +1422,9 @@ export class DeploymentsService {
             metadata: {
               preparedDeploymentId: prepared.id,
               retryOfRunId,
+              correlationId,
+              autoStartBuild,
+              deployAfterBuild,
               target: prepared.target,
               commitSha: prepared.commitSha,
               configVersion: prepared.configVersion,
@@ -717,6 +1437,7 @@ export class DeploymentsService {
           projectId,
           preparedDeploymentId: prepared.id,
           target: prepared.target,
+          action: 'VALIDATE',
         };
 
         await tx.deploymentOutbox.create({
@@ -763,7 +1484,7 @@ export class DeploymentsService {
             projectId,
             target: prepared.target,
             status: {
-              in: [DeploymentRunStatus.QUEUED, DeploymentRunStatus.VALIDATING],
+              in: ACTIVE_RUN_DB_STATUSES,
             },
           },
         });
@@ -783,8 +1504,31 @@ export class DeploymentsService {
     }
 
     if (createdOrExisting.created) {
+      this.logStructured({
+        deploymentId: prepared.id,
+        runId: createdOrExisting.run.id,
+        projectId,
+        attemptNumber: 0,
+        stage: 'QUEUED',
+        severity: 'INFO',
+        message: initialEventMessage,
+        correlationId: createdOrExisting.run.correlationId || correlationId,
+      });
       await this.outboxRelay.publishRunNow(createdOrExisting.run.id).catch(() => false);
       await this.queueService.publishRunEventHint(createdOrExisting.run.id).catch(() => undefined);
+      await this.auditService.record({
+        actorUserId: userId,
+        actorType: AuditActorType.USER,
+        actorLabel: 'owner',
+        projectId,
+        target: prepared.target,
+        action: 'DEPLOYMENT_REQUESTED',
+        decision: AuditDecision.ALLOW,
+        outcome: AuditOutcome.SUCCEEDED,
+        summary: initialEventMessage,
+        correlationId: createdOrExisting.run.correlationId || correlationId,
+        metadata: { runId: createdOrExisting.run.id, commitSha: prepared.commitSha },
+      });
     }
 
     return this.toDeploymentRunDto(createdOrExisting.run);
@@ -795,8 +1539,24 @@ export class DeploymentsService {
     const runs = await this.prisma.deploymentRun.findMany({
       where: { projectId },
       orderBy: [{ createdAt: 'desc' }],
+      include: {
+        artifacts: {
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+        },
+        scanResults: {
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+        },
+      },
     });
-    return runs.map((run) => this.toDeploymentRunDto(run));
+    return runs.map((run) =>
+      this.toDeploymentRunDto(
+        run,
+        run.artifacts[0] ?? null,
+        run.scanResults[0] ?? null,
+      ),
+    );
   }
 
   async findRunForOwner(
@@ -832,33 +1592,157 @@ export class DeploymentsService {
     runId: string,
   ): Promise<DeploymentRunDetailResponseDto> {
     const run = await this.findRunForOwner(userId, projectId, runId);
-    const events = await this.prisma.deploymentEvent.findMany({
-      where: { deploymentRunId: run.id },
-      orderBy: { seq: 'asc' },
-    });
+    const [events, buildAttempts, latestArtifact, latestScan, logs] = await Promise.all([
+      this.prisma.deploymentEvent.findMany({
+        where: { deploymentRunId: run.id },
+        orderBy: { seq: 'asc' },
+      }),
+      this.prisma.buildAttempt.findMany({
+        where: { deploymentRunId: run.id },
+        orderBy: { attemptNumber: 'asc' },
+      }),
+      this.prisma.buildArtifact.findFirst({
+        where: { deploymentRunId: run.id },
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.vulnerabilityScanResult.findFirst({
+        where: { deploymentRunId: run.id },
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.buildLogEntry.findMany({
+        where: { deploymentRunId: run.id },
+        orderBy: { seq: 'asc' },
+        take: 2000,
+      }),
+    ]);
+
+    const latestAttemptId = buildAttempts[buildAttempts.length - 1]?.id ?? null;
+    const stages = latestAttemptId
+      ? await this.prisma.buildStage.findMany({
+          where: { buildAttemptId: latestAttemptId },
+          orderBy: { orderIndex: 'asc' },
+        })
+      : [];
+
     return {
-      run: this.toDeploymentRunDto(run),
+      run: this.toDeploymentRunDto(run, latestArtifact, latestScan),
       events: events.map((event) => this.toDeploymentEventDto(event)),
+      stages: stages.map((stage) => this.toBuildStageDto(stage)),
+      buildAttempts: buildAttempts.map((a) => this.toBuildAttemptDto(a)),
+      latestArtifact: latestArtifact ? this.toBuildArtifactDto(latestArtifact) : null,
+      latestScan: latestScan ? this.toVulnerabilityScanResultDto(latestScan) : null,
+      logs: logs.map((entry) => this.toBuildLogEntryDto(entry)),
     };
   }
 
-  async getRunEventsAfter(
+  async listRunLogs(
+    userId: string,
+    projectId: string,
+    runId: string,
+    options: { afterSeq?: number; stage?: string; search?: string; limit?: number },
+  ): Promise<BuildLogEntryDto[]> {
+    const run = await this.findRunForOwner(userId, projectId, runId);
+    const limit = Math.min(2000, Math.max(1, options.limit ?? 1000));
+
+    const logs = await this.prisma.buildLogEntry.findMany({
+      where: {
+        deploymentRunId: run.id,
+        ...(options.afterSeq && options.afterSeq > 0
+          ? { seq: { gt: options.afterSeq } }
+          : {}),
+        ...(options.stage ? { stage: options.stage as BuildStage['stage'] } : {}),
+        ...(options.search
+          ? { message: { contains: options.search, mode: 'insensitive' } }
+          : {}),
+      },
+      orderBy: { seq: 'asc' },
+      take: limit,
+    });
+    return logs.map((entry) => this.toBuildLogEntryDto(entry));
+  }
+
+  async listRunArtifacts(
+    userId: string,
+    projectId: string,
+    runId: string,
+  ): Promise<BuildArtifactDto[]> {
+    const run = await this.findRunForOwner(userId, projectId, runId);
+    const artifacts = await this.prisma.buildArtifact.findMany({
+      where: { deploymentRunId: run.id },
+      orderBy: { createdAt: 'desc' },
+    });
+    return artifacts.map((a) => this.toBuildArtifactDto(a));
+  }
+
+  async listRunScans(
+    userId: string,
+    projectId: string,
+    runId: string,
+  ): Promise<VulnerabilityScanResultDto[]> {
+    const run = await this.findRunForOwner(userId, projectId, runId);
+    const scans = await this.prisma.vulnerabilityScanResult.findMany({
+      where: { deploymentRunId: run.id },
+      orderBy: { createdAt: 'desc' },
+    });
+    return scans.map((s) => this.toVulnerabilityScanResultDto(s));
+  }
+
+  async getRunStreamDelta(
     userId: string,
     projectId: string,
     runId: string,
     afterSeq: number,
-  ): Promise<{ run: DeploymentRunDto; events: DeploymentEventDto[] }> {
+    afterLogSeq: number,
+  ): Promise<{
+    run: DeploymentRunDto;
+    events: DeploymentEventDto[];
+    logs: BuildLogEntryDto[];
+    stages: BuildStageDto[];
+  }> {
     const run = await this.findRunForOwner(userId, projectId, runId);
-    const events = await this.prisma.deploymentEvent.findMany({
-      where: {
-        deploymentRunId: run.id,
-        seq: { gt: afterSeq },
-      },
-      orderBy: { seq: 'asc' },
-    });
+    const [events, logs, latestAttempt, latestArtifact, latestScan] = await Promise.all([
+      this.prisma.deploymentEvent.findMany({
+        where: {
+          deploymentRunId: run.id,
+          seq: { gt: afterSeq },
+        },
+        orderBy: { seq: 'asc' },
+      }),
+      this.prisma.buildLogEntry.findMany({
+        where: {
+          deploymentRunId: run.id,
+          seq: { gt: afterLogSeq },
+        },
+        orderBy: { seq: 'asc' },
+        take: 500,
+      }),
+      this.prisma.buildAttempt.findFirst({
+        where: { deploymentRunId: run.id },
+        orderBy: { attemptNumber: 'desc' },
+        select: { id: true },
+      }),
+      this.prisma.buildArtifact.findFirst({
+        where: { deploymentRunId: run.id },
+        orderBy: { createdAt: 'desc' },
+      }),
+      this.prisma.vulnerabilityScanResult.findFirst({
+        where: { deploymentRunId: run.id },
+        orderBy: { createdAt: 'desc' },
+      }),
+    ]);
+
+    const stages = latestAttempt
+      ? await this.prisma.buildStage.findMany({
+          where: { buildAttemptId: latestAttempt.id },
+          orderBy: { orderIndex: 'asc' },
+        })
+      : [];
+
     return {
-      run: this.toDeploymentRunDto(run),
+      run: this.toDeploymentRunDto(run, latestArtifact, latestScan),
       events: events.map((event) => this.toDeploymentEventDto(event)),
+      logs: logs.map((entry) => this.toBuildLogEntryDto(entry)),
+      stages: stages.map((stage) => this.toBuildStageDto(stage)),
     };
   }
 
@@ -867,7 +1751,7 @@ export class DeploymentsService {
     projectId: string,
     runId: string,
   ): Promise<DeploymentRunDetailResponseDto> {
-    await this.findRunForOwner(userId, projectId, runId);
+    const snapshotBefore = await this.findRunForOwner(userId, projectId, runId);
 
     await this.prisma.$transaction(async (tx) => {
       const current = await tx.deploymentRun.findFirst({
@@ -880,10 +1764,13 @@ export class DeploymentsService {
         });
       }
 
-      if (current.status === DeploymentRunStatus.QUEUED) {
+      if (
+        current.status === DeploymentRunStatus.QUEUED ||
+        (current.status === DeploymentRunStatus.BUILD_QUEUED && !current.claimToken)
+      ) {
         const now = new Date();
         const updated = await tx.deploymentRun.updateMany({
-          where: { id: current.id, status: DeploymentRunStatus.QUEUED },
+          where: { id: current.id, status: current.status },
           data: {
             status: DeploymentRunStatus.CANCELLED,
             cancelRequestedAt: now,
@@ -901,7 +1788,7 @@ export class DeploymentsService {
               level: DeploymentEventLevel.INFO,
               status: DeploymentRunStatus.CANCELLED,
               attemptNumber: current.attemptNumber,
-              message: 'Deployment run cancelled while waiting in queue.',
+              message: `Deployment run cancelled while in "${DEPLOYMENT_RUN_STATUS_LABELS[current.status]}".`,
             },
           });
           await tx.deploymentOutbox.updateMany({
@@ -915,12 +1802,32 @@ export class DeploymentsService {
               lastError: null,
             },
           });
+          await tx.runtimeOperation.updateMany({
+            where: {
+              deploymentRunId: current.id,
+              status: { in: [RuntimeOperationStatus.QUEUED, RuntimeOperationStatus.IN_PROGRESS] },
+            },
+            data: {
+              status: RuntimeOperationStatus.CANCELLED,
+              cancelRequestedAt: now,
+              finishedAt: now,
+              phase: 'CANCELLED',
+            },
+          });
           return;
         }
-        // Raced with worker claiming the run; re-read inside transaction below.
         const raced = await tx.deploymentRun.findUnique({ where: { id: current.id } });
-        if (raced && raced.status === DeploymentRunStatus.VALIDATING) {
-          await this.markValidatingCancelRequested(tx, raced);
+        if (
+          raced &&
+          (raced.status === DeploymentRunStatus.VALIDATING ||
+            raced.status === DeploymentRunStatus.BUILD_QUEUED ||
+            raced.status === DeploymentRunStatus.BUILDING ||
+            raced.status === DeploymentRunStatus.SCANNING ||
+            raced.status === DeploymentRunStatus.STARTING ||
+            raced.status === DeploymentRunStatus.HEALTH_CHECKING ||
+            raced.status === DeploymentRunStatus.ROUTING)
+        ) {
+          await this.markActiveCancelRequested(tx, raced);
           return;
         }
         if (raced && raced.status === DeploymentRunStatus.CANCELLED) {
@@ -934,8 +1841,16 @@ export class DeploymentsService {
         }
       }
 
-      if (current.status === DeploymentRunStatus.VALIDATING) {
-        await this.markValidatingCancelRequested(tx, current);
+      if (
+        current.status === DeploymentRunStatus.VALIDATING ||
+        current.status === DeploymentRunStatus.BUILD_QUEUED ||
+        current.status === DeploymentRunStatus.BUILDING ||
+        current.status === DeploymentRunStatus.SCANNING ||
+        current.status === DeploymentRunStatus.STARTING ||
+        current.status === DeploymentRunStatus.HEALTH_CHECKING ||
+        current.status === DeploymentRunStatus.ROUTING
+      ) {
+        await this.markActiveCancelRequested(tx, current);
         return;
       }
 
@@ -949,11 +1864,31 @@ export class DeploymentsService {
       });
     });
 
+    if (
+      snapshotBefore.jenkinsQueueId ||
+      snapshotBefore.jenkinsBuildNumber
+    ) {
+      await this.bestEffortCancelJenkins(snapshotBefore);
+    }
+
     await this.queueService.publishRunEventHint(runId).catch(() => undefined);
+    await this.auditService.record({
+      actorUserId: userId,
+      actorType: AuditActorType.USER,
+      actorLabel: 'owner',
+      projectId,
+      target: snapshotBefore.target,
+      action: 'DEPLOYMENT_CANCELLED',
+      decision: AuditDecision.ALLOW,
+      outcome: AuditOutcome.CANCELLED,
+      summary: `Cancelled or requested cancellation for deployment ${snapshotBefore.commitSha.slice(0, 7)}.`,
+      correlationId: snapshotBefore.correlationId ?? runId,
+      metadata: { runId },
+    });
     return this.getRunDetail(userId, projectId, runId);
   }
 
-  private async markValidatingCancelRequested(
+  private async markActiveCancelRequested(
     tx: Prisma.TransactionClient,
     run: DeploymentRun,
   ): Promise<void> {
@@ -964,7 +1899,7 @@ export class DeploymentsService {
     const updated = await tx.deploymentRun.updateMany({
       where: {
         id: run.id,
-        status: DeploymentRunStatus.VALIDATING,
+        status: run.status,
         cancelRequestedAt: null,
       },
       data: {
@@ -977,10 +1912,9 @@ export class DeploymentsService {
           deploymentRunId: run.id,
           type: 'CANCEL_REQUESTED',
           level: DeploymentEventLevel.WARN,
-          status: DeploymentRunStatus.VALIDATING,
-          attemptNumber: run.attemptNumber,
-          message:
-            'Cancellation requested while validating; worker will stop at the next checkpoint.',
+          status: run.status,
+          attemptNumber: Math.max(run.attemptNumber, run.buildAttemptNumber),
+          message: `Cancellation requested during ${DEPLOYMENT_RUN_STATUS_LABELS[run.status]}; stopping active execution cleanly.`,
         },
       });
     }

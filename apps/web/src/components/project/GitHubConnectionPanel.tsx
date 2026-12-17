@@ -13,7 +13,8 @@ import {
   useSelectRepositoryMutation,
   useUpdateBranchMutation,
 } from '../../lib/queries';
-import { Alert, Badge, Button, Card, InputField } from '../ui/Primitives';
+import { SearchIcon } from '../ui/Icons';
+import { Alert, Badge, Button, Card, Skeleton } from '../ui/Primitives';
 import { CopyShaButton } from './CopyShaButton';
 
 interface GitHubConnectionPanelProps {
@@ -60,18 +61,14 @@ export function GitHubConnectionPanel({
   const filteredRepos = useMemo(() => {
     const list = reposQuery.data?.repositories ?? [];
     const term = repoSearch.trim().toLowerCase();
-    if (!term) {
-      return list;
-    }
+    if (!term) return list;
     return list.filter((repo) => repo.fullName.toLowerCase().includes(term));
   }, [reposQuery.data, repoSearch]);
 
   const filteredBranches = useMemo(() => {
     const list = branchesQuery.data?.branches ?? [];
     const term = branchSearch.trim().toLowerCase();
-    if (!term) {
-      return list;
-    }
+    if (!term) return list;
     return list.filter((branch) => branch.name.toLowerCase().includes(term));
   }, [branchesQuery.data, branchSearch]);
 
@@ -150,7 +147,7 @@ export function GitHubConnectionPanel({
       <div className="flex flex-col gap-3 border-b border-border pb-4 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h2 className="text-lg font-semibold text-ink">
-            1. GitHub repository &amp; branch
+            GitHub repository &amp; branch
           </h2>
           <p className="mt-0.5 text-sm text-ink-muted">
             Authorize a GitHub App with read-only Contents and Metadata access to bind a
@@ -176,7 +173,10 @@ export function GitHubConnectionPanel({
       {actionError ? <Alert message={actionError} /> : null}
 
       {statusLoading || repoLoading ? (
-        <p className="text-sm text-ink-muted">Checking GitHub connection status...</p>
+        <div className="space-y-3" role="status" aria-label="Checking GitHub connection">
+          <Skeleton className="h-14 w-full" />
+          <Skeleton className="h-28 w-full" />
+        </div>
       ) : statusError ? (
         <Alert
           title="Could not check GitHub integration"
@@ -192,24 +192,22 @@ export function GitHubConnectionPanel({
           }
         />
       ) : !githubStatus?.configured ? (
-        <div className="rounded-token border border-border bg-surface-muted p-4 space-y-2">
+        <div className="space-y-2 border-t border-border pt-4">
           <p className="text-sm font-semibold text-ink">
             GitHub App configuration is not complete on this server
           </p>
           <p className="text-sm text-ink-secondary">
             To connect repositories, configure{' '}
-            <code className="font-mono text-xs">
+            <code className="font-mono text-xs text-ink">
               {githubStatus?.missing.join(', ') || 'GitHub App environment variables'}
             </code>{' '}
-            in <code className="font-mono text-xs">.env.dev</code>, place the PEM key at{' '}
-            <code className="font-mono text-xs">.local-secrets/github-app.pem</code>, and set
+            in <code className="font-mono text-xs text-ink">.env.dev</code>, place the PEM key at{' '}
+            <code className="font-mono text-xs text-ink">.local-secrets/github-app.pem</code>, and set
             the callback URL to{' '}
-            <code className="font-mono text-xs">{githubStatus?.callbackUrl}</code>.
+            <code className="font-mono text-xs text-ink">{githubStatus?.callbackUrl}</code>.
           </p>
           <p className="text-xs text-ink-muted">
-            See <code className="font-mono">docs/github-setup.md</code> for step-by-step
-            setup instructions. Account management and saved application configuration continue
-            to work normally.
+            See <code className="font-mono">README.md</code> for local GitHub App setup instructions. Account management and saved application configuration continue to work normally.
           </p>
         </div>
       ) : !githubStatus.userConnected ? (
@@ -222,7 +220,7 @@ export function GitHubConnectionPanel({
               action={
                 <a
                   href={`http://localhost:8081/projects/${encodeURIComponent(projectId)}`}
-                  className="inline-flex items-center justify-center rounded-token bg-accent px-3 py-1.5 text-xs font-medium text-white hover:bg-accent-hover"
+                  className="df-pressable inline-flex items-center justify-center rounded-token bg-accent px-3 py-1.5 text-xs font-semibold text-[var(--df-accent-ink)] hover:bg-accent-hover"
                 >
                   Open on localhost
                 </a>
@@ -230,14 +228,13 @@ export function GitHubConnectionPanel({
             />
           ) : null}
 
-          <div className="flex flex-col gap-3 rounded-token border border-border bg-surface-muted p-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex flex-col gap-3 rounded-token border border-border bg-bg-secondary p-4 sm:flex-row sm:items-center sm:justify-between">
             <div>
               <p className="text-sm font-medium text-ink">
                 Connect your GitHub account
               </p>
               <p className="text-xs text-ink-muted">
-                DeployForge only requests read-only repository access through your GitHub
-                App installations.
+                DeployForge requests read-only repository access through your GitHub App installations.
               </p>
             </div>
             <Button
@@ -250,58 +247,63 @@ export function GitHubConnectionPanel({
         </div>
       ) : repository ? (
         <div className="space-y-5">
-          <div className="rounded-token border border-border bg-surface-muted p-4 space-y-3">
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-              <div className="space-y-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-mono text-sm font-semibold text-ink">
-                    {repository.fullName}
-                  </span>
-                  <Badge tone={repository.isPrivate ? 'neutral' : 'accent'}>
-                    {repository.isPrivate ? 'Private' : 'Public'}
-                  </Badge>
-                </div>
-                <div className="flex flex-wrap items-center gap-3 text-xs text-ink-secondary">
-                  <span>
-                    Branch:{' '}
-                    <strong className="font-mono text-ink">
-                      {repository.selectedBranch}
-                    </strong>
-                  </span>
-                  <span className="inline-flex items-center gap-1.5">
-                    Commit SHA: <CopyShaButton sha={repository.resolvedCommitSha} />
-                  </span>
-                </div>
-                <p className="text-xs text-ink-muted">
-                  SHA resolved {formatDateTime(repository.shaResolvedAt)}
-                </p>
+          <div className="flex flex-col gap-3 rounded-token border border-border bg-bg-secondary p-4 sm:flex-row sm:items-start sm:justify-between">
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono text-sm font-semibold text-ink">
+                  {repository.fullName}
+                </span>
+                <Badge tone={repository.isPrivate ? 'neutral' : 'accent'}>
+                  {repository.isPrivate ? 'Private' : 'Public'}
+                </Badge>
               </div>
+              <div className="flex flex-wrap items-center gap-3 text-xs text-ink-secondary">
+                <span>
+                  Branch:{' '}
+                  <strong className="font-mono text-ink">
+                    {repository.selectedBranch}
+                  </strong>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  Commit SHA: <CopyShaButton sha={repository.resolvedCommitSha} />
+                </span>
+              </div>
+              <p className="font-mono text-xs tabular-nums text-ink-muted">
+                SHA resolved {formatDateTime(repository.shaResolvedAt)}
+              </p>
+            </div>
 
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <Button
-                  variant="secondary"
-                  onClick={() => void handleDisconnectRepo()}
-                  disabled={disconnectRepoMutation.isPending}
-                >
-                  {disconnectRepoMutation.isPending
-                    ? 'Disconnecting...'
-                    : 'Change or disconnect repo'}
-                </Button>
-              </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <Button
+                variant="secondary"
+                onClick={() => void handleDisconnectRepo()}
+                disabled={disconnectRepoMutation.isPending}
+              >
+                {disconnectRepoMutation.isPending
+                  ? 'Disconnecting...'
+                  : 'Change repository'}
+              </Button>
             </div>
           </div>
 
           <div className="space-y-3">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-              <div className="w-full sm:max-w-xs">
-                <InputField
-                  name="branchSearch"
-                  label="Switch branch"
-                  type="search"
-                  placeholder="Filter branches..."
-                  value={branchSearch}
-                  onChange={(event) => setBranchSearch(event.target.value)}
-                />
+              <div className="w-full sm:max-w-xs space-y-1.5">
+                <label htmlFor="branch-search-input" className="block text-sm font-medium text-ink">
+                  Switch branch
+                </label>
+                <div className="relative">
+                  <SearchIcon className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-muted" />
+                  <input
+                    id="branch-search-input"
+                    name="branchSearch"
+                    type="search"
+                    placeholder="Filter branches..."
+                    value={branchSearch}
+                    onChange={(event) => setBranchSearch(event.target.value)}
+                    className="block w-full rounded-token border border-border bg-surface py-2 pl-9 pr-3 text-sm text-ink placeholder:text-ink-muted hover:border-border-strong"
+                  />
+                </div>
               </div>
               <Button
                 variant="secondary"
@@ -313,7 +315,10 @@ export function GitHubConnectionPanel({
             </div>
 
             {branchesQuery.isLoading ? (
-              <p className="text-sm text-ink-muted">Loading branches from GitHub...</p>
+              <div className="space-y-2">
+                <Skeleton className="h-10 w-full" />
+                <Skeleton className="h-10 w-full" />
+              </div>
             ) : branchesQuery.isError ? (
               <Alert
                 title="Could not load branches"
@@ -339,15 +344,22 @@ export function GitHubConnectionPanel({
                 }
               />
             ) : filteredBranches.length === 0 ? (
-              <p className="text-sm text-ink-muted">
-                {branchesQuery.data?.branches.length === 0
-                  ? 'This repository has no branches yet.'
-                  : 'No branches match your search.'}
-              </p>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-token border border-border bg-bg-secondary px-4 py-3 text-sm text-ink-muted">
+                <span>
+                  {branchesQuery.data?.branches.length === 0
+                    ? 'This repository has no branches yet.'
+                    : 'No branches match your search.'}
+                </span>
+                {branchSearch ? (
+                  <Button variant="ghost" className="text-xs" onClick={() => setBranchSearch('')}>
+                    Clear search
+                  </Button>
+                ) : null}
+              </div>
             ) : (
               <ul
                 aria-label="Repository branches"
-                className="max-h-56 divide-y divide-border overflow-y-auto rounded-token border border-border bg-surface"
+                className="max-h-60 divide-y divide-border overflow-y-auto rounded-token border border-border bg-bg-secondary"
               >
                 {filteredBranches.map((branch) => {
                   const isSelected = branch.name === repository.selectedBranch;
@@ -367,6 +379,7 @@ export function GitHubConnectionPanel({
                       </div>
                       <Button
                         variant={isSelected ? 'secondary' : 'primary'}
+                        className="px-3 py-1.5 text-xs"
                         disabled={isSelected || updateBranchMutation.isPending}
                         onClick={() => void handleSelectBranch(branch.name)}
                       >
@@ -382,15 +395,22 @@ export function GitHubConnectionPanel({
       ) : (
         <div className="space-y-4">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-            <div className="w-full sm:max-w-sm">
-              <InputField
-                name="repoSearch"
-                label="Select an authorized repository"
-                type="search"
-                placeholder="Search by owner/repository..."
-                value={repoSearch}
-                onChange={(event) => setRepoSearch(event.target.value)}
-              />
+            <div className="w-full sm:max-w-sm space-y-1.5">
+              <label htmlFor="repo-search-input" className="block text-sm font-medium text-ink">
+                Select an authorized repository
+              </label>
+              <div className="relative">
+                <SearchIcon className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-muted" />
+                <input
+                  id="repo-search-input"
+                  name="repoSearch"
+                  type="search"
+                  placeholder="Search by owner/repository..."
+                  value={repoSearch}
+                  onChange={(event) => setRepoSearch(event.target.value)}
+                  className="block w-full rounded-token border border-border bg-surface py-2 pl-9 pr-3 text-sm text-ink placeholder:text-ink-muted hover:border-border-strong"
+                />
+              </div>
             </div>
             <div className="flex items-center gap-2">
               <Button
@@ -411,9 +431,10 @@ export function GitHubConnectionPanel({
           </div>
 
           {reposQuery.isLoading ? (
-            <p className="text-sm text-ink-muted">
-              Loading GitHub App repositories...
-            </p>
+            <div className="space-y-2">
+              <Skeleton className="h-12 w-full" />
+              <Skeleton className="h-12 w-full" />
+            </div>
           ) : reposQuery.isError ? (
             <Alert
               title="Could not list repositories"
@@ -439,7 +460,7 @@ export function GitHubConnectionPanel({
               }
             />
           ) : (reposQuery.data?.repositories.length ?? 0) === 0 ? (
-            <div className="rounded-token border border-border bg-surface-muted p-4 space-y-2">
+            <div className="rounded-token border border-border bg-bg-secondary p-4 space-y-2">
               <p className="text-sm font-medium text-ink">
                 No repositories installed for this GitHub App
               </p>
@@ -449,13 +470,16 @@ export function GitHubConnectionPanel({
               </p>
             </div>
           ) : filteredRepos.length === 0 ? (
-            <p className="text-sm text-ink-muted">
-              No repositories match &ldquo;{repoSearch}&rdquo;.
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-token border border-border bg-bg-secondary px-4 py-3 text-sm text-ink-muted">
+              <span>No repositories match &ldquo;{repoSearch}&rdquo;.</span>
+              <Button variant="ghost" className="text-xs" onClick={() => setRepoSearch('')}>
+                Clear search
+              </Button>
+            </div>
           ) : (
             <ul
               aria-label="Authorized repositories"
-              className="max-h-72 divide-y divide-border overflow-y-auto rounded-token border border-border bg-surface"
+              className="max-h-72 divide-y divide-border overflow-y-auto rounded-token border border-border bg-bg-secondary"
             >
               {filteredRepos.map((repo) => (
                 <li
@@ -476,6 +500,7 @@ export function GitHubConnectionPanel({
                     </p>
                   </div>
                   <Button
+                    className="px-3 py-1.5 text-xs"
                     disabled={selectRepoMutation.isPending}
                     onClick={() =>
                       void handleSelectRepo(

@@ -7,7 +7,12 @@ import {
   Logger,
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
-import type { ApiErrorResponseDto, ApiFieldErrorDto } from '@deployforge/contracts';
+import {
+  type ApiErrorResponseDto,
+  type ApiFieldErrorDto,
+  redactMetadataJson,
+  redactSensitiveText,
+} from '@deployforge/contracts';
 
 interface ExceptionPayload {
   code?: string;
@@ -65,12 +70,16 @@ export class AllExceptionsFilter implements ExceptionFilter {
     }
 
     const safePath = (request.originalUrl || request.url).split('?')[0];
+    const redactedMessage = redactSensitiveText(message).slice(0, 500);
+    const redactedDetails = details
+      ? (redactMetadataJson(details) as Record<string, unknown>)
+      : undefined;
     const body: ApiErrorResponseDto = {
       statusCode,
       code,
-      message,
+      message: redactedMessage,
       ...(errors ? { errors } : {}),
-      ...(details ? { details } : {}),
+      ...(redactedDetails ? { details: redactedDetails } : {}),
       timestamp: new Date().toISOString(),
       path: safePath,
     };

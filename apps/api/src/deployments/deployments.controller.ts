@@ -31,11 +31,14 @@ import {
 import type { Response } from 'express';
 import {
   type ApplicationConfigDto,
+  type BuildArtifactDto,
+  type BuildServiceStatusDto,
   type DeployTarget,
   DeployTargetSchema,
   type DeploymentRunDetailResponseDto,
   type DeploymentRunDto,
   type DeploymentRunListResponseDto,
+  type DeploymentRunLogsResponseDto,
   isTerminalDeploymentRunStatus,
   type MessageResponseDto,
   type PreparedDeploymentDto,
@@ -50,16 +53,21 @@ import {
   RetryDeploymentRunSchema,
   type SaveAppConfigInput,
   SaveAppConfigSchema,
+  type StartBuildInput,
+  StartBuildSchema,
   type UpsertVariableInput,
   UpsertVariableSchema,
+  type VulnerabilityScanResultDto,
 } from '@deployforge/contracts';
 import type { RequestWithAuth } from '../auth/auth.types';
 import { CsrfGuard } from '../auth/csrf.guard';
 import { SessionAuthGuard } from '../auth/session.guard';
+import { RateLimitPolicy, SharedRateLimitGuard } from '../common/rate-limit.guard';
 import { ZodValidationPipe } from '../common/zod-validation.pipe';
 import { QueueService } from '../queue/queue.service';
 import {
   ApplicationConfigDocDto,
+  BuildServiceStatusDocDto,
   DeploymentRunDetailDocDto,
   DeploymentRunDocDto,
   DeploymentRunListDocDto,
@@ -71,13 +79,15 @@ import {
   QueueDeploymentBodyDto,
   RetryDeploymentRunBodyDto,
   SaveAppConfigBodyDto,
+  StartBuildBodyDto,
   UpsertVariableBodyDto,
 } from './deployments.dtos';
 import { DeploymentsService } from './deployments.service';
 
 @ApiTags('Configuration, Deployment Preparation & Runs')
 @Controller('projects/:id')
-@UseGuards(SessionAuthGuard)
+@UseGuards(SessionAuthGuard, SharedRateLimitGuard)
+@RateLimitPolicy('read')
 export class DeploymentsController {
   constructor(
     @Inject(DeploymentsService)
@@ -97,7 +107,7 @@ export class DeploymentsController {
     return parsed.data;
   }
 
-  private parseAfterSeq(
+  private parseSeqParam(
     headerValue: string | string[] | undefined,
     queryLastEventId?: string,
     queryAfterSeq?: string,
@@ -178,6 +188,16 @@ export class DeploymentsController {
     return { message: 'Environment variable deleted.' };
   }
 
+  @Get('build-status')
+  @ApiOperation({ summary: 'Get Jenkins build service availability and execution authorization policy for this project' })
+  @ApiOkResponse({ type: BuildServiceStatusDocDto })
+  getProjectBuildStatus(
+    @Req() request: RequestWithAuth,
+    @Param('id') id: string,
+  ): Promise<BuildServiceStatusDto> {
+    return this.deploymentsService.getBuildServiceStatus(request.currentUser!.id, id);
+  }
+
   @Post('deployments/prepare')
   @UseGuards(CsrfGuard)
   @HttpCode(HttpStatus.CREATED)
@@ -238,7 +258,7 @@ export class DeploymentsController {
   }
 
   @Get('runs')
-  @ApiOperation({ summary: 'List deployment runs for a project' })
+  @ApiOperation({ summary: 'List deployment and build runs for a project' })
   @ApiOkResponse({ type: DeploymentRunListDocDto })
   @ApiNotFoundResponse({ description: 'Project not found' })
   async listRuns(
@@ -250,7 +270,7 @@ export class DeploymentsController {
   }
 
   @Get('runs/:runId')
-  @ApiOperation({ summary: 'Get deployment run details and full ordered event history' })
+  @ApiOperation({ summary: 'Get deployment run details, stages, logs, artifact metadata, and vulnerability scan results' })
   @ApiOkResponse({ type: DeploymentRunDetailDocDto })
   @ApiNotFoundResponse({ description: 'Project or deployment run not found' })
   getRunDetail(
@@ -265,10 +285,92 @@ export class DeploymentsController {
     );
   }
 
+  @Post('runs/:runId/build')
+  @UseGuards(CsrfGuard)
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Start an authorized Jenkins build for an eligible Ready for build run' })
+  @ApiBody({ type: StartBuildBodyDto, required: false })
+  @ApiOkResponse({ type: DeploymentRunDetailDocDto })
+  @ApiConflictResponse({ description: 'Run is not Ready for build or another run is active' })
+  @ApiForbiddenResponse({ description: 'Repository execution is not authorized or CSRF invalid' })
+  startBuild(
+    @Req() request: RequestWithAuth,
+    @Param('id') id: string,
+    @Param('runId') runId: string,
+    @Body(new ZodValidationPipe(StartBuildSchema)) body: StartBuildInput,
+  ): Promise<DeploymentRunDetailResponseDto> {
+    return this.deploymentsService.startBuild(
+      request.currentUser!.id,
+      id,
+      runId,
+      body,
+    );
+  }
+
+  @Get('runs/:runId/logs')
+  @ApiOperation({ summary: 'Retrieve persisted sanitized build logs for a run' })
+  @ApiOkResponse({ description: 'Ordered sanitized build log entries' })
+  async getRunLogs(
+    @Req() request: RequestWithAuth,
+    @Param('id') id: string,
+    @Param('runId') runId: string,
+    @Query('afterSeq') afterSeq?: string,
+    @Query('stage') stage?: string,
+    @Query('search') search?: string,
+    @Query('limit') limit?: string,
+  ): Promise<DeploymentRunLogsResponseDto> {
+    const parsedAfter = afterSeq ? Number.parseInt(afterSeq, 10) : 0;
+    const parsedLimit = limit ? Number.parseInt(limit, 10) : undefined;
+    const logs = await this.deploymentsService.listRunLogs(
+      request.currentUser!.id,
+      id,
+      runId,
+      {
+        afterSeq: Number.isFinite(parsedAfter) && parsedAfter > 0 ? parsedAfter : 0,
+        stage: stage?.trim() || undefined,
+        search: search?.trim() || undefined,
+        limit: Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+      },
+    );
+    return { logs };
+  }
+
+  @Get('runs/:runId/artifacts')
+  @ApiOperation({ summary: 'Retrieve verified OCI image artifacts produced by a run' })
+  @ApiOkResponse({ description: 'List of immutable image artifacts' })
+  async getRunArtifacts(
+    @Req() request: RequestWithAuth,
+    @Param('id') id: string,
+    @Param('runId') runId: string,
+  ): Promise<{ artifacts: BuildArtifactDto[] }> {
+    const artifacts = await this.deploymentsService.listRunArtifacts(
+      request.currentUser!.id,
+      id,
+      runId,
+    );
+    return { artifacts };
+  }
+
+  @Get('runs/:runId/scans')
+  @ApiOperation({ summary: 'Retrieve vulnerability scan results recorded for a run' })
+  @ApiOkResponse({ description: 'List of Trivy vulnerability scan results' })
+  async getRunScans(
+    @Req() request: RequestWithAuth,
+    @Param('id') id: string,
+    @Param('runId') runId: string,
+  ): Promise<{ scans: VulnerabilityScanResultDto[] }> {
+    const scans = await this.deploymentsService.listRunScans(
+      request.currentUser!.id,
+      id,
+      runId,
+    );
+    return { scans };
+  }
+
   @Post('runs/:runId/cancel')
   @UseGuards(CsrfGuard)
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Cancel a queued run or request cooperative cancellation for a validating run' })
+  @ApiOperation({ summary: 'Cancel a queued run or request cooperative cancellation for an active validation/build run' })
   @ApiOkResponse({ type: DeploymentRunDetailDocDto })
   @ApiConflictResponse({ description: 'Run has already reached a non-cancellable terminal status' })
   @ApiNotFoundResponse({ description: 'Project or deployment run not found' })
@@ -309,9 +411,9 @@ export class DeploymentsController {
   }
 
   @Get('runs/:runId/events/stream')
-  @ApiOperation({ summary: 'Stream persisted deployment run events over authenticated Server-Sent Events (SSE)' })
+  @ApiOperation({ summary: 'Stream persisted deployment events, build stages, and incremental build logs over SSE' })
   @ApiProduces('text/event-stream')
-  @ApiOkResponse({ description: 'SSE stream of ordered deployment run events' })
+  @ApiOkResponse({ description: 'SSE stream of ordered deployment run events and build logs' })
   @ApiNotFoundResponse({ description: 'Project or deployment run not found' })
   async streamRunEvents(
     @Req() request: RequestWithAuth,
@@ -320,15 +422,17 @@ export class DeploymentsController {
     @Param('runId') runId: string,
     @Query('lastEventId') queryLastEventId?: string,
     @Query('afterSeq') queryAfterSeq?: string,
+    @Query('afterLogSeq') queryAfterLogSeq?: string,
   ): Promise<void> {
     const userId = request.currentUser!.id;
     await this.deploymentsService.findRunForOwner(userId, id, runId);
 
-    let lastSentSeq = this.parseAfterSeq(
+    let lastSentSeq = this.parseSeqParam(
       request.headers['last-event-id'],
       queryLastEventId,
       queryAfterSeq,
     );
+    let lastSentLogSeq = this.parseSeqParam(undefined, undefined, queryAfterLogSeq);
 
     response.status(HttpStatus.OK);
     response.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -342,6 +446,7 @@ export class DeploymentsController {
       let flushing = false;
       let pendingFlush = false;
       let lastRunSignature = '';
+      let lastStagesSignature = '';
       let pollTimer: NodeJS.Timeout | null = null;
       let heartbeatTimer: NodeJS.Timeout | null = null;
       let unsubscribe: (() => void) | null = null;
@@ -385,12 +490,14 @@ export class DeploymentsController {
         }
         flushing = true;
         try {
-          const { run, events } = await this.deploymentsService.getRunEventsAfter(
-            userId,
-            id,
-            runId,
-            lastSentSeq,
-          );
+          const { run, events, logs, stages } =
+            await this.deploymentsService.getRunStreamDelta(
+              userId,
+              id,
+              runId,
+              lastSentSeq,
+              lastSentLogSeq,
+            );
 
           for (const event of events) {
             lastSentSeq = event.seq;
@@ -399,13 +506,31 @@ export class DeploymentsController {
             );
           }
 
-          const signature = `${run.status}:${run.attemptNumber}:${run.cancelRequestedAt ?? ''}:${run.updatedAt}`;
+          for (const logEntry of logs) {
+            lastSentLogSeq = logEntry.seq;
+            writeFrame(
+              `event: build-log\ndata: ${JSON.stringify(logEntry)}\n\n`,
+            );
+          }
+
+          const stagesSignature = stages
+            .map((s) => `${s.stage}:${s.status}:${s.durationMs ?? ''}`)
+            .join('|');
+          if (stagesSignature && stagesSignature !== lastStagesSignature) {
+            lastStagesSignature = stagesSignature;
+            writeFrame(`event: build-stages\ndata: ${JSON.stringify(stages)}\n\n`);
+          }
+
+          const signature = `${run.status}:${run.attemptNumber}:${run.buildAttemptNumber}:${run.jenkinsBuildNumber ?? ''}:${run.cancelRequestedAt ?? ''}:${run.updatedAt}`;
           if (signature !== lastRunSignature) {
             lastRunSignature = signature;
             writeFrame(`event: run-state\ndata: ${JSON.stringify(run)}\n\n`);
           }
 
-          if (isTerminalDeploymentRunStatus(run.status)) {
+          const isPreflightTerminalOnly =
+            run.status === 'READY_FOR_BUILD' && !run.autoStartBuild;
+
+          if (isTerminalDeploymentRunStatus(run.status) || isPreflightTerminalOnly) {
             writeFrame(`event: run-terminal\ndata: ${JSON.stringify(run)}\n\n`);
             cleanup();
           }

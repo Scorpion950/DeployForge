@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { Link, Navigate, useNavigate } from 'react-router-dom';
 import { SignupSchema } from '@deployforge/contracts';
+import { AuthSplitLayout } from '../components/auth/AuthSplitLayout';
 import { Alert, Button, Card, InputField, PasswordField } from '../components/ui/Primitives';
 import { ApiClientError } from '../lib/api';
 import { useSessionQuery, useSignupMutation } from '../lib/queries';
@@ -60,11 +61,17 @@ export function SignupPage() {
   }
 
   return (
-    <div className="mx-auto max-w-md px-4 py-12 sm:px-6">
-      <Card className="p-6 sm:p-8">
-        <div className="space-y-1">
-          <h1 className="text-xl font-bold text-ink">Create your developer account</h1>
-          <p className="text-sm text-ink-muted">
+    <AuthSplitLayout
+      eyebrow="Private Developer Account"
+      headline="Build every revision with a verifiable trail."
+      summary="Create an isolated workspace to configure Node.js, Vite, or Dockerfile builds and run containers locally."
+    >
+      <Card className="border-border-strong bg-surface p-6 sm:p-8 shadow-2xl shadow-black/40">
+        <div className="space-y-1.5">
+          <h1 className="text-2xl font-semibold tracking-tight text-ink">
+            Create your developer account
+          </h1>
+          <p className="text-sm text-ink-secondary">
             New accounts start with the developer role and a private workspace.
           </p>
         </div>
@@ -80,8 +87,11 @@ export function SignupPage() {
             required
             placeholder="Asha Rao"
             value={displayName}
-            onChange={(event) => setDisplayName(event.target.value)}
-            error={fieldErrors.displayName}
+            onChange={(event) => {
+              setDisplayName(event.target.value);
+              if (fieldErrors.displayName) setFieldErrors((prev) => ({ ...prev, displayName: '' }));
+            }}
+            error={fieldErrors.displayName || undefined}
           />
 
           <InputField
@@ -92,8 +102,11 @@ export function SignupPage() {
             required
             placeholder="asha@example.com"
             value={email}
-            onChange={(event) => setEmail(event.target.value)}
-            error={fieldErrors.email}
+            onChange={(event) => {
+              setEmail(event.target.value);
+              if (fieldErrors.email) setFieldErrors((prev) => ({ ...prev, email: '' }));
+            }}
+            error={fieldErrors.email || undefined}
           />
 
           <PasswordField
@@ -103,8 +116,11 @@ export function SignupPage() {
             required
             hint="Use at least 8 characters."
             value={password}
-            onChange={(event) => setPassword(event.target.value)}
-            error={fieldErrors.password}
+            onChange={(event) => {
+              setPassword(event.target.value);
+              if (fieldErrors.password) setFieldErrors((prev) => ({ ...prev, password: '' }));
+            }}
+            error={fieldErrors.password || undefined}
           />
 
           <Button type="submit" className="w-full" disabled={signupMutation.isPending}>
@@ -112,13 +128,16 @@ export function SignupPage() {
           </Button>
         </form>
 
-        <p className="mt-5 text-center text-sm text-ink-muted">
+        <p className="mt-6 border-t border-border pt-5 text-center text-sm text-ink-muted">
           Already have an account?{' '}
-          <Link to="/login" className="font-medium text-accent hover:underline">
+          <Link
+            to="/login"
+            className="font-medium text-accent transition-colors hover:text-accent-hover hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent rounded"
+          >
             Sign in
           </Link>
         </p>
       </Card>
-    </div>
+    </AuthSplitLayout>
   );
 }

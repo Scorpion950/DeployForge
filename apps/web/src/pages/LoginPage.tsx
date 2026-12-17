@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { LoginSchema } from '@deployforge/contracts';
+import { AuthSplitLayout } from '../components/auth/AuthSplitLayout';
 import { Alert, Button, Card, InputField, PasswordField } from '../components/ui/Primitives';
 import { ApiClientError } from '../lib/api';
 import { useLoginMutation, useSessionQuery } from '../lib/queries';
@@ -54,12 +55,16 @@ export function LoginPage() {
   }
 
   return (
-    <div className="mx-auto max-w-md px-4 py-12 sm:px-6">
-      <Card className="p-6 sm:p-8">
-        <div className="space-y-1">
-          <h1 className="text-xl font-bold text-ink">Sign in to DeployForge</h1>
-          <p className="text-sm text-ink-muted">
-            Access your projects and account settings.
+    <AuthSplitLayout
+      eyebrow="Developer Workspace"
+      headline="Pick up right where your build left off."
+      summary="Connect repositories, pin exact commits, watch real Jenkins output, and manage local deployments."
+    >
+      <Card className="border-border-strong bg-surface p-6 sm:p-8 shadow-2xl shadow-black/40">
+        <div className="space-y-1.5">
+          <h1 className="text-2xl font-semibold tracking-tight text-ink">Sign in to DeployForge</h1>
+          <p className="text-sm text-ink-secondary">
+            Access your projects, prepared revisions, and local runtimes.
           </p>
         </div>
 
@@ -74,8 +79,11 @@ export function LoginPage() {
             required
             placeholder="asha@example.com"
             value={email}
-            onChange={(event) => setEmail(event.target.value)}
-            error={fieldErrors.email}
+            onChange={(event) => {
+              setEmail(event.target.value);
+              if (fieldErrors.email) setFieldErrors((prev) => ({ ...prev, email: '' }));
+            }}
+            error={fieldErrors.email || undefined}
           />
 
           <PasswordField
@@ -84,8 +92,11 @@ export function LoginPage() {
             autoComplete="current-password"
             required
             value={password}
-            onChange={(event) => setPassword(event.target.value)}
-            error={fieldErrors.password}
+            onChange={(event) => {
+              setPassword(event.target.value);
+              if (fieldErrors.password) setFieldErrors((prev) => ({ ...prev, password: '' }));
+            }}
+            error={fieldErrors.password || undefined}
           />
 
           <Button type="submit" className="w-full" disabled={loginMutation.isPending}>
@@ -93,13 +104,16 @@ export function LoginPage() {
           </Button>
         </form>
 
-        <p className="mt-5 text-center text-sm text-ink-muted">
+        <p className="mt-6 border-t border-border pt-5 text-center text-sm text-ink-muted">
           Need an account?{' '}
-          <Link to="/signup" className="font-medium text-accent hover:underline">
+          <Link
+            to="/signup"
+            className="font-medium text-accent transition-colors hover:text-accent-hover hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent rounded"
+          >
             Create account
           </Link>
         </p>
       </Card>
-    </div>
+    </AuthSplitLayout>
   );
 }

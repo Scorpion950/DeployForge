@@ -1,0 +1,38 @@
+-- AlterEnum
+ALTER TYPE "DeploymentRunStatus" ADD VALUE 'BUILD_QUEUED';
+ALTER TYPE "DeploymentRunStatus" ADD VALUE 'BUILDING';
+ALTER TYPE "DeploymentRunStatus" ADD VALUE 'SCANNING';
+ALTER TYPE "DeploymentRunStatus" ADD VALUE 'IMAGE_READY';
+ALTER TYPE "DeploymentRunStatus" ADD VALUE 'TIMED_OUT';
+
+-- CreateEnum
+CREATE TYPE "BuildStageName" AS ENUM (
+  'SOURCE_RETRIEVAL',
+  'DEPENDENCY_INSTALL',
+  'TESTS',
+  'APP_BUILD',
+  'IMAGE_GENERATION',
+  'VULNERABILITY_SCAN',
+  'ARTIFACT_REGISTRATION'
+);
+
+-- CreateEnum
+CREATE TYPE "BuildStageStatus" AS ENUM (
+  'PENDING',
+  'RUNNING',
+  'SUCCEEDED',
+  'SKIPPED',
+  'FAILED',
+  'CANCELLED',
+  'TIMED_OUT'
+);
+
+-- CreateEnum
+CREATE TYPE "VulnerabilityPolicyOutcome" AS ENUM (
+  'PASSED',
+  'FAILED_POLICY',
+  'SCANNER_ERROR'
+);
+
+-- CreateEnum
+CREATE TYPE "BuildLogLevel" AS ENUM ('DEBUG', 'INFO', 'WARN', 'ERROR');

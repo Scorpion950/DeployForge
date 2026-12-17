@@ -1,17 +1,27 @@
 name: deployforge-platform-dev
 
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-deployforge_dev}
       POSTGRES_USER: ${POSTGRES_USER:-deployforge}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env.dev}
     volumes:
       - deployforge_dev_pgdata:/var/lib/postgresql/data
+    networks:
+      - platform_net
     expose:
       - "5432"
+    mem_limit: 256m
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
@@ -22,11 +32,15 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    logging: *default-logging
     command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
     volumes:
       - deployforge_dev_redisdata:/data
+    networks:
+      - platform_net
     expose:
       - "6379"
+    mem_limit: 128m
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -40,11 +54,149 @@ services:
       dockerfile: apps/api/Dockerfile
       target: migrate
     restart: "no"
+    logging: *default-logging
     env_file:
       - .env.dev
+    networks:
+      - platform_net
     depends_on:
       postgres:
         condition: service_healthy
+
+  registry:
+    image: registry:2
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+    ports:
+      - "127.0.0.1:5050:5000"
+    volumes:
+      - deployforge_dev_registry_data:/var/lib/registry
+    networks:
+      - platform_net
+      - build_net
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5000/v2/ >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+      start_period: 5s
+
+  buildkit:
+    image: moby/buildkit:v0.21.0-rootless
+    restart: unless-stopped
+    logging: *default-logging
+    command:
+      - --addr
+      - tcp://0.0.0.0:1234
+      - --oci-worker-no-process-sandbox
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+    volumes:
+      - deployforge_dev_buildkit_cache:/home/user/.local/share/buildkit
+    networks:
+      - build_net
+    expose:
+      - "1234"
+    mem_limit: 1536m
+    cpus: 2.0
+    pids_limit: 512
+    healthcheck:
+      test: ["CMD", "buildctl", "--addr", "tcp://127.0.0.1:1234", "debug", "workers"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+      start_period: 10s
+
+  smoke-runner:
+    build:
+      context: .
+      dockerfile: smoke-runner/Dockerfile
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      SMOKE_RUNNER_PORT: 4010
+      SMOKE_REGISTRY_PULL_HOST: ${SMOKE_REGISTRY_PULL_HOST:-127.0.0.1:5050}
+      SMOKE_DOCKER_NETWORK: deployforge-platform-dev_smoke_net
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - platform_net
+      - smoke_net
+    expose:
+      - "4010"
+    mem_limit: 128m
+    cpus: 0.5
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4010/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+
+  jenkins:
+    build:
+      context: .
+      dockerfile: jenkins/controller/Dockerfile
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      JENKINS_ADMIN_USER: ${JENKINS_ADMIN_USER:-df_admin}
+      JENKINS_SERVICE_USER: ${JENKINS_SERVICE_USER:-deployforge_svc}
+      JENKINS_AGENT_AUTH_USER: ${JENKINS_AGENT_AUTH_USER:-agent_connector}
+      JENKINS_AGENT_EXECUTORS: ${JENKINS_AGENT_EXECUTORS:-1}
+    ports:
+      - "127.0.0.1:8082:8080"
+    volumes:
+      - deployforge_dev_jenkins_home:/var/jenkins_home
+      - ./.local-secrets/jenkins:/run/secrets/jenkins:ro
+    networks:
+      - platform_net
+    mem_limit: 1280m
+    cpus: 1.5
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/login >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 16
+      start_period: 45s
+
+  jenkins-agent:
+    build:
+      context: .
+      dockerfile: jenkins/agent/Dockerfile
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      JENKINS_URL: http://jenkins:8080
+      JENKINS_AGENT_NAME: deployforge-build-agent
+      JENKINS_AGENT_AUTH_USER: ${JENKINS_AGENT_AUTH_USER:-agent_connector}
+      JENKINS_AGENT_CONNECT_PASSWORD_FILE: /run/secrets/jenkins/agent_connect_password
+    volumes:
+      - deployforge_dev_staging:/var/deployforge-staging:ro
+      - deployforge_dev_trivy_cache:/var/cache/trivy
+      - ./.local-secrets/jenkins/agent_connect_password:/run/secrets/jenkins/agent_connect_password:ro
+    networks:
+      - platform_net
+      - build_net
+    depends_on:
+      jenkins:
+        condition: service_healthy
+      buildkit:
+        condition: service_healthy
+      registry:
+        condition: service_healthy
+    mem_limit: 768m
+    cpus: 1.5
+    healthcheck:
+      test: ["CMD-SHELL", "grep -qa agent.jar /proc/1/cmdline || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 20s
 
   api:
     build:
@@ -52,10 +204,14 @@ services:
       dockerfile: apps/api/Dockerfile
       target: runtime
     restart: unless-stopped
+    logging: *default-logging
     env_file:
       - .env.dev
     volumes:
       - ./.local-secrets/github-app.pem:/run/secrets/deployforge-github-app.pem:ro
+      - ./.local-secrets/jenkins/service_password:/run/secrets/jenkins/service_password:ro
+    networks:
+      - platform_net
     depends_on:
       postgres:
         condition: service_healthy
@@ -65,6 +221,7 @@ services:
         condition: service_completed_successfully
     expose:
       - "3001"
+    mem_limit: 384m
     healthcheck:
       test:
         [
@@ -84,10 +241,22 @@ services:
       dockerfile: apps/worker/Dockerfile
       target: runtime
     restart: unless-stopped
+    logging: *default-logging
     env_file:
       - .env.dev
+    environment:
+      GITHUB_WEBHOOK_SECRET: ""
+      SMOKE_RUNNER_URL: ${SMOKE_RUNNER_URL:-http://smoke-runner:4010}
+      RUNTIME_RUNNER_URL: ${RUNTIME_RUNNER_URL:-http://runtime-runner:4020}
+      RUNTIME_RUNNER_TOKEN_FILE: ${RUNTIME_RUNNER_TOKEN_FILE:-/run/secrets/runtime/runner_token}
+      APP_GATEWAY_PORT: ${APP_GATEWAY_PORT:-8083}
     volumes:
       - ./.local-secrets/github-app.pem:/run/secrets/deployforge-github-app.pem:ro
+      - ./.local-secrets/jenkins/service_password:/run/secrets/jenkins/service_password:ro
+      - ./.local-secrets/runtime/runner_token:/run/secrets/runtime/runner_token:ro
+      - deployforge_dev_staging:/var/deployforge-staging:rw
+    networks:
+      - platform_net
     depends_on:
       postgres:
         condition: service_healthy
@@ -95,6 +264,23 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      smoke-runner:
+        condition: service_healthy
+      runtime-runner:
+        condition: service_healthy
+    mem_limit: 512m
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "const fs=require('fs');const t=Number(fs.readFileSync('/tmp/worker-healthy','utf8'));process.exit(Number.isFinite(t)&&(Date.now()-t)<45000?0:1)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
 
   web:
     build:
@@ -104,8 +290,12 @@ services:
         VITE_APP_NAME: ${VITE_APP_NAME:-DeployForge}
         VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api/v1}
     restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - platform_net
     expose:
       - "80"
+    mem_limit: 64m
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null || exit 1"]
       interval: 10s
@@ -116,15 +306,19 @@ services:
   gateway:
     image: nginx:1.27-alpine
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - "127.0.0.1:8081:80"
     volumes:
       - ./nginx/dev.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      - platform_net
     depends_on:
       api:
         condition: service_healthy
       web:
         condition: service_healthy
+    mem_limit: 64m
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/api/v1/health/live >/dev/null || exit 1"]
       interval: 10s
@@ -132,6 +326,144 @@ services:
       retries: 6
       start_period: 5s
 
+  runtime-runner:
+    build:
+      context: .
+      dockerfile: runtime-runner/Dockerfile
+    restart: unless-stopped
+    logging: *default-logging
+    environment:
+      RUNTIME_RUNNER_PORT: 4020
+      RUNTIME_REGISTRY_PULL_HOST: ${SMOKE_REGISTRY_PULL_HOST:-127.0.0.1:5050}
+      RUNTIME_ROUTES_DIR: /etc/app-routes
+      APP_GATEWAY_CONTAINER: deployforge-platform-dev-app-gateway-1
+      RUNTIME_RUNNER_CONTAINER: deployforge-platform-dev-runtime-runner-1
+      APP_GATEWAY_HOST: app-gateway
+      APP_GATEWAY_INTERNAL_PORT: 80
+      RUNTIME_RUNNER_TOKEN_FILE: /run/secrets/runtime/runner_token
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - deployforge_dev_app_routes:/etc/app-routes:rw
+      - ./.local-secrets/runtime/runner_token:/run/secrets/runtime/runner_token:ro
+    networks:
+      - platform_net
+      - app_gateway_net
+    expose:
+      - "4020"
+    mem_limit: 192m
+    cpus: 0.5
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4020/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+
+  app-gateway:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    logging: *default-logging
+    ports:
+      - "127.0.0.1:${APP_GATEWAY_PORT:-8083}:80"
+    volumes:
+      - ./nginx/app-gateway.conf:/etc/nginx/conf.d/default.conf:ro
+      - deployforge_dev_app_routes:/etc/nginx/df-routes:ro
+    networks:
+      - app_gateway_net
+    mem_limit: 96m
+    healthcheck:
+      test: ["CMD-SHELL", "nginx -t >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+
+  infra-worker:
+    profiles: ["aws-infra"]
+    build:
+      context: .
+      dockerfile: apps/infra-worker/Dockerfile
+      target: runtime
+    restart: unless-stopped
+    logging: *default-logging
+    env_file:
+      - .env.dev
+    environment:
+      GITHUB_WEBHOOK_SECRET: ""
+      INFRA_TERRAFORM_ROOT: /opt/deployforge/terraform/environments/aws-demo
+      INFRA_ARTIFACTS_DIR: /var/deployforge-infra-artifacts
+      INFRA_WORK_DIR: /var/deployforge-infra-work
+      INFRA_AWS_CONFIG_FILE: /run/secrets/aws-session/config
+      INFRA_AWS_SHARED_CREDENTIALS_FILE: /run/secrets/aws-session/credentials
+    volumes:
+      - ./.local-secrets/aws-session:/run/secrets/aws-session:ro
+      - deployforge_dev_infra_artifacts:/var/deployforge-infra-artifacts:rw
+      - deployforge_dev_infra_work:/var/deployforge-infra-work:rw
+    networks:
+      - platform_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    mem_limit: 512m
+    cpus: 1.0
+
+  aws-runtime-worker:
+    profiles: ["aws-runtime"]
+    build:
+      context: .
+      dockerfile: apps/aws-runtime-worker/Dockerfile
+      target: runtime
+    restart: unless-stopped
+    logging: *default-logging
+    env_file:
+      - .env.dev
+    environment:
+      GITHUB_WEBHOOK_SECRET: ""
+      AWS_RUNTIME_WORK_DIR: /var/deployforge-aws-work
+      INFRA_AWS_CONFIG_FILE: /run/secrets/aws-session/config
+      INFRA_AWS_SHARED_CREDENTIALS_FILE: /run/secrets/aws-session/credentials
+      REGISTRY_URL: ${REGISTRY_URL:-http://registry:5000}
+    volumes:
+      - ./.local-secrets/aws-session:/run/secrets/aws-session:ro
+      - deployforge_dev_aws_runtime_work:/var/deployforge-aws-work:rw
+    networks:
+      - platform_net
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      registry:
+        condition: service_healthy
+    mem_limit: 384m
+    cpus: 1.0
+
+networks:
+  platform_net:
+    driver: bridge
+  build_net:
+    driver: bridge
+  smoke_net:
+    driver: bridge
+    internal: true
+  app_gateway_net:
+    driver: bridge
+
 volumes:
   deployforge_dev_pgdata:
   deployforge_dev_redisdata:
+  deployforge_dev_jenkins_home:
+  deployforge_dev_buildkit_cache:
+  deployforge_dev_registry_data:
+  deployforge_dev_trivy_cache:
+  deployforge_dev_staging:
+  deployforge_dev_app_routes:
+  deployforge_dev_infra_artifacts:
+  deployforge_dev_infra_work:
+  deployforge_dev_aws_runtime_work:

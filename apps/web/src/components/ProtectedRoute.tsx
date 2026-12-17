@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { useSessionQuery } from '../lib/queries';
-import { Alert, Button } from './ui/Primitives';
+import { Alert, Button, Skeleton } from './ui/Primitives';
 
 export function ProtectedRoute({ children }: { children: ReactNode }) {
   const location = useLocation();
@@ -9,15 +9,20 @@ export function ProtectedRoute({ children }: { children: ReactNode }) {
 
   if (sessionQuery.isLoading) {
     return (
-      <div className="mx-auto max-w-5xl px-4 py-12">
-        <p className="text-sm text-ink-muted">Checking session...</p>
+      <div
+        aria-label="Checking session"
+        role="status"
+        className="mx-auto max-w-4xl px-6 py-10 sm:px-8 lg:px-10 space-y-4"
+      >
+        <Skeleton className="h-7 w-40" />
+        <Skeleton className="h-24 w-full rounded-token-lg" />
       </div>
     );
   }
 
   if (sessionQuery.isError) {
     return (
-      <div className="mx-auto max-w-xl px-4 py-12">
+      <div className="mx-auto max-w-xl px-6 py-12 sm:px-8">
         <Alert
           title="Unable to verify session"
           message={

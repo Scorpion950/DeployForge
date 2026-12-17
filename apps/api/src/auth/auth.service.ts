@@ -27,12 +27,21 @@ const DUMMY_ARGON2_HASH =
 export class AuthService {
   constructor(@Inject(PrismaService) private readonly prisma: PrismaService) {}
 
+  isUserOperator(user: Pick<User, 'role' | 'email'>): boolean {
+    if (user.role === Role.ADMINISTRATOR) {
+      return true;
+    }
+    const config = loadAppConfig();
+    return config.infra.operatorEmails.includes(normalizeEmail(user.email));
+  }
+
   toUserDto(user: Pick<User, 'id' | 'email' | 'displayName' | 'role' | 'createdAt' | 'updatedAt'>): UserDto {
     return {
       id: user.id,
       email: user.email,
       displayName: user.displayName,
       role: user.role,
+      isOperator: this.isUserOperator(user),
       createdAt: user.createdAt.toISOString(),
       updatedAt: user.updatedAt.toISOString(),
     };

@@ -6,8 +6,10 @@ const config: Config = {
     extend: {
       colors: {
         bg: 'var(--df-bg)',
+        'bg-secondary': 'var(--df-bg-secondary)',
         surface: 'var(--df-surface)',
         'surface-muted': 'var(--df-surface-muted)',
+        'surface-elevated': 'var(--df-surface-elevated)',
         border: 'var(--df-border)',
         'border-strong': 'var(--df-border-strong)',
         ink: 'var(--df-text)',

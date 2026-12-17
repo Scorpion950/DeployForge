@@ -23,7 +23,9 @@ import {
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
 import { SkipThrottle, ThrottlerGuard } from '@nestjs/throttler';
+import { AuditActorType, AuditDecision, AuditOutcome } from '@deployforge/database';
 import type { Response } from 'express';
+import { AuditService } from '../audit/audit.service';
 import {
   type AuthSessionResponseDto,
   type CsrfResponseDto,
@@ -49,7 +51,10 @@ import { SessionAuthGuard } from './session.guard';
 @ApiTags('Auth')
 @Controller('auth')
 export class AuthController {
-  constructor(@Inject(AuthService) private readonly authService: AuthService) {}
+  constructor(
+    @Inject(AuthService) private readonly authService: AuthService,
+    @Inject(AuditService) private readonly auditService: AuditService,
+  ) {}
 
   @Get('csrf')
   @SkipThrottle()
@@ -94,6 +99,16 @@ export class AuthController {
       result.response.csrfToken,
       new Date(result.response.expiresAt),
     );
+    await this.auditService.record({
+      actorUserId: result.response.user.id,
+      actorType: AuditActorType.USER,
+      actorLabel: result.response.user.email,
+      action: 'AUTH_SIGNUP',
+      decision: AuditDecision.ALLOW,
+      outcome: AuditOutcome.SUCCEEDED,
+      summary: 'New developer account created and signed in.',
+      correlationId: result.response.user.id,
+    });
     return result.response;
   }
 
@@ -111,14 +126,38 @@ export class AuthController {
     @Body(new ZodValidationPipe(LoginSchema)) body: LoginInput,
     @Res({ passthrough: true }) response: Response,
   ): Promise<AuthSessionResponseDto> {
-    const result = await this.authService.login(body);
-    this.setAuthCookies(
-      response,
-      result.rawSessionToken,
-      result.response.csrfToken,
-      new Date(result.response.expiresAt),
-    );
-    return result.response;
+    try {
+      const result = await this.authService.login(body);
+      this.setAuthCookies(
+        response,
+        result.rawSessionToken,
+        result.response.csrfToken,
+        new Date(result.response.expiresAt),
+      );
+      await this.auditService.record({
+        actorUserId: result.response.user.id,
+        actorType: result.response.user.isOperator ? AuditActorType.OPERATOR : AuditActorType.USER,
+        actorLabel: result.response.user.email,
+        action: 'AUTH_LOGIN',
+        decision: AuditDecision.ALLOW,
+        outcome: AuditOutcome.SUCCEEDED,
+        summary: 'Account signed in successfully.',
+        correlationId: result.response.user.id,
+      });
+      return result.response;
+    } catch (err) {
+      await this.auditService.record({
+        actorType: AuditActorType.USER,
+        actorLabel: body.email.trim().toLowerCase().slice(0, 80) || 'unknown',
+        action: 'AUTH_LOGIN_FAILED',
+        decision: AuditDecision.DENY,
+        outcome: AuditOutcome.FAILED,
+        reasonCode: 'INVALID_CREDENTIALS',
+        summary: 'Sign-in rejected due to invalid credentials.',
+        correlationId: 'auth-login-failed',
+      });
+      throw err;
+    }
   }
 
   @Get('session')
@@ -163,6 +202,18 @@ export class AuthController {
   ): Promise<MessageResponseDto> {
     const config = loadAppConfig();
     await this.authService.revokeSession(request.currentSession!.id);
+    await this.auditService.record({
+      actorUserId: request.currentUser!.id,
+      actorType: this.authService.isUserOperator(request.currentUser!)
+        ? AuditActorType.OPERATOR
+        : AuditActorType.USER,
+      actorLabel: request.currentUser!.email,
+      action: 'AUTH_LOGOUT',
+      decision: AuditDecision.ALLOW,
+      outcome: AuditOutcome.SUCCEEDED,
+      summary: 'Session signed out and revoked.',
+      correlationId: request.currentSession!.id,
+    });
 
     response.clearCookie(config.sessionCookieName, {
       httpOnly: true,

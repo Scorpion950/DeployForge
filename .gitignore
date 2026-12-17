@@ -4,18 +4,55 @@
 !.env.example
 *.pem
 *.key
+*.p12
+*.pfx
 /.local-secrets/
 /.local-tools/
-terraform.tfstate
-terraform.tfstate.*
-.terraform/
 
-# Local build and editor files
+# Terraform working directories, state, plans, and local variable files
+.terraform/
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfplan.*
+*.tfvars
+!*.tfvars.example
+
+# Build workspaces, Jenkins runtime data, caches, and generated artifacts
+.jenkins-home/
+.build-workspaces/
+.scanner-cache/
+.artifacts/
+*.tar
+*.tar.gz
+*.oci
+*.zip
+*.bak
+*.dump
+*.sql.gz
+*.log
+*.tsbuildinfo
 node_modules/
 dist/
-*.tsbuildinfo
+build/
 coverage/
+.cache/
+.turbo/
+.vite/
+.pnpm-store/
 test-results/
 playwright-report/
+
+# OS, editor, and local assistant state
 .DS_Store
+Thumbs.db
 .vscode/
+/.github/modernize/
+.agents/
+.agent/
+.claude/
+.codex/
+.cursor/
+.gemini/
+.antigravity/

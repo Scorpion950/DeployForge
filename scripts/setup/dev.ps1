@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-  [int]$TimeoutSeconds = 120
+  [int]$TimeoutSeconds = 240,
+  [switch]$Build
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,6 +24,9 @@ $composeFile = Join-Path $repoRoot 'compose.dev.yaml'
 $envExamplePath = Join-Path $repoRoot '.env.example'
 $envDevPath = Join-Path $repoRoot '.env.dev'
 $localSecretsDir = Join-Path $repoRoot '.local-secrets'
+$jenkinsSecretsDir = Join-Path $localSecretsDir 'jenkins'
+$runtimeSecretsDir = Join-Path $localSecretsDir 'runtime'
+$awsSessionSecretsDir = Join-Path $localSecretsDir 'aws-session'
 $pemPath = Join-Path $localSecretsDir 'github-app.pem'
 
 if (-not (Test-Path $composeFile) -or -not (Test-Path $envExamplePath)) {
@@ -30,23 +34,44 @@ if (-not (Test-Path $composeFile) -or -not (Test-Path $envExamplePath)) {
   exit 1
 }
 
-Write-Host "Checking Docker Desktop availability..."
+Write-Host "Checking Docker Desktop availability and drive space..."
 docker info *> $null
 if ($LASTEXITCODE -ne 0) {
   Write-Error "Docker Desktop is not running or not reachable. Start Docker Desktop and rerun this script."
   exit 1
 }
+Get-PSDrive -Name C,E -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB,2)}} | Format-Table -AutoSize
 
 if (-not (Test-Path $localSecretsDir)) {
   New-Item -ItemType Directory -Force -Path $localSecretsDir | Out-Null
 }
+if (-not (Test-Path $jenkinsSecretsDir)) {
+  New-Item -ItemType Directory -Force -Path $jenkinsSecretsDir | Out-Null
+}
+if (-not (Test-Path $runtimeSecretsDir)) {
+  New-Item -ItemType Directory -Force -Path $runtimeSecretsDir | Out-Null
+}
+if (-not (Test-Path $awsSessionSecretsDir)) {
+  New-Item -ItemType Directory -Force -Path $awsSessionSecretsDir | Out-Null
+}
 
-# Clean up an empty directory if Docker previously auto-created one for a missing PEM mount.
 if ((Test-Path $pemPath -PathType Container) -and ((Get-ChildItem -Force $pemPath).Count -eq 0)) {
   Remove-Item -Force $pemPath
 }
 
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+# Idempotently generate Jenkins and local runtime runner secret files if missing (never overwrite existing ones).
+foreach ($secretName in @('admin_password', 'service_password', 'agent_connect_password')) {
+  $secretFile = Join-Path $jenkinsSecretsDir $secretName
+  if (-not (Test-Path $secretFile -PathType Leaf)) {
+    [System.IO.File]::WriteAllText($secretFile, (New-RandomHex -ByteLength 20), $utf8NoBom)
+  }
+}
+$runnerTokenFile = Join-Path $runtimeSecretsDir 'runner_token'
+if (-not (Test-Path $runnerTokenFile -PathType Leaf)) {
+  [System.IO.File]::WriteAllText($runnerTokenFile, (New-RandomHex -ByteLength 32), $utf8NoBom)
+}
 
 if (-not (Test-Path $envDevPath)) {
   Write-Host "Initializing .env.dev from .env.example with generated local secrets..."
@@ -81,7 +106,6 @@ else {
   $existingLines = [System.IO.File]::ReadAllLines($envDevPath, $utf8NoBom)
   $changed = $false
 
-  # Upgrade single-origin local APP_ORIGIN to allow both localhost:8081 and 127.0.0.1:8081.
   $normalizedLines = foreach ($line in $existingLines) {
     if ($line -eq 'APP_ORIGIN=http://127.0.0.1:8081' -or $line -eq 'APP_ORIGIN=http://localhost:8081') {
       $changed = $true
@@ -120,7 +144,6 @@ else {
     }
   }
 
-  # Ensure APP_ENCRYPTION_KEY is populated if present as an empty placeholder.
   if ($existingKeys.ContainsKey('APP_ENCRYPTION_KEY') -and [string]::IsNullOrWhiteSpace($existingKeys['APP_ENCRYPTION_KEY'])) {
     $newEnc = New-RandomHex -ByteLength 32
     $normalizedLines = foreach ($line in $normalizedLines) {
@@ -140,10 +163,22 @@ else {
   }
 }
 
-Write-Host "Building and starting DeployForge dev stack (migrations run automatically)..."
-docker compose --env-file .env.dev -f compose.dev.yaml up -d --build
+docker compose --env-file .env.dev -f compose.dev.yaml config --quiet
 if ($LASTEXITCODE -ne 0) {
-  Write-Error "Failed to build or start compose.dev.yaml."
+  Write-Error "compose.dev.yaml validation failed."
+  exit $LASTEXITCODE
+}
+
+if ($Build) {
+  Write-Host "Serializing image builds and reconciling DeployForge dev stack..."
+  docker compose --parallel 1 --env-file .env.dev -f compose.dev.yaml up -d --build
+}
+else {
+  Write-Host "Starting and reconciling DeployForge dev stack (reusing cached images where available)..."
+  docker compose --parallel 1 --env-file .env.dev -f compose.dev.yaml up -d
+}
+if ($LASTEXITCODE -ne 0) {
+  Write-Error "Failed to start or reconcile compose.dev.yaml."
   exit $LASTEXITCODE
 }
 
@@ -174,8 +209,8 @@ while ((Get-Date) -lt $deadline) {
 
 if (-not $isReady) {
   Write-Host "Timed out waiting for readiness. Current container status:"
-  docker compose --env-file .env.dev -f compose.dev.yaml ps
-  docker compose --env-file .env.dev -f compose.dev.yaml logs --tail 50 api migrate
+  docker compose --env-file .env.dev -f compose.dev.yaml ps -a
+  docker compose --env-file .env.dev -f compose.dev.yaml logs --tail 50 api worker migrate
   Write-Error "DeployForge dev stack did not become ready within ${TimeoutSeconds}s."
   exit 1
 }
@@ -183,8 +218,11 @@ if (-not $isReady) {
 Write-Host ""
 Write-Host "DeployForge dev platform is ready:"
 Write-Host "  App URLs:     http://localhost:8081 and http://127.0.0.1:8081"
+Write-Host "  Deployed Apps: http://<project-slug>-<id>.localhost:8083 (via app-gateway)"
+Write-Host "  Jenkins UI:   http://localhost:8082 (admin user: df_admin; password stored in .local-secrets/jenkins/admin_password)"
+Write-Host "  Registry:     http://127.0.0.1:5050"
 Write-Host "  OpenAPI Docs: http://localhost:8081/api/v1/docs"
 Write-Host "  Health Ready: http://127.0.0.1:8081/api/v1/health/ready"
 if (-not (Test-Path $pemPath -PathType Leaf)) {
-  Write-Host "  GitHub App:   Not configured yet (optional for Brick 1; see docs/github-setup.md)."
+  Write-Host "  GitHub App:   Not configured yet (see README.md for local GitHub App setup)."
 }

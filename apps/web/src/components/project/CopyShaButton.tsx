@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { CheckIcon, CopyIcon } from '../ui/Icons';
 
 export function CopyShaButton({ sha }: { sha: string }) {
   const [copied, setCopied] = useState(false);
@@ -15,7 +16,7 @@ export function CopyShaButton({ sha }: { sha: string }) {
   }
 
   return (
-    <span className="inline-flex items-center gap-2">
+    <span className="inline-flex items-center gap-1.5">
       <code
         title={sha}
         className="rounded-[var(--df-radius-sm)] border border-border bg-surface-muted px-2 py-0.5 font-mono text-xs tabular-nums text-ink"
@@ -26,9 +27,19 @@ export function CopyShaButton({ sha }: { sha: string }) {
         type="button"
         onClick={() => void handleCopy()}
         aria-label={`Copy full commit SHA ${sha}`}
-        className="inline-flex min-w-[5.25rem] items-center justify-center rounded-[var(--df-radius-sm)] border border-border bg-surface px-2 py-0.5 text-xs font-medium text-ink-secondary hover:bg-surface-muted hover:text-ink transition-colors cursor-pointer"
+        className="df-pressable inline-flex w-[5.5rem] items-center justify-center gap-1 rounded-[var(--df-radius-sm)] border border-border bg-surface px-2 py-0.5 text-xs font-medium text-ink-secondary hover:border-border-strong hover:bg-surface-muted hover:text-ink cursor-pointer"
       >
-        {copied ? 'Copied' : 'Copy SHA'}
+        {copied ? (
+          <>
+            <CheckIcon className="h-3 w-3 text-success" />
+            <span>Copied</span>
+          </>
+        ) : (
+          <>
+            <CopyIcon className="h-3 w-3 text-ink-muted" />
+            <span>Copy SHA</span>
+          </>
+        )}
       </button>
     </span>
   );

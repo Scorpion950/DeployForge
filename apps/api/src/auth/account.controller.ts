@@ -20,6 +20,8 @@ import {
   UpdateAccountSchema,
   type UserDto,
 } from '@deployforge/contracts';
+import { AuditActorType, AuditDecision, AuditOutcome } from '@deployforge/database';
+import { AuditService } from '../audit/audit.service';
 import { ZodValidationPipe } from '../common/zod-validation.pipe';
 import { UpdateAccountBodyDto, UserResponseDto } from './auth.dtos';
 import { AuthService } from './auth.service';
@@ -31,7 +33,10 @@ import { SessionAuthGuard } from './session.guard';
 @Controller('account')
 @UseGuards(SessionAuthGuard)
 export class AccountController {
-  constructor(@Inject(AuthService) private readonly authService: AuthService) {}
+  constructor(
+    @Inject(AuthService) private readonly authService: AuthService,
+    @Inject(AuditService) private readonly auditService: AuditService,
+  ) {}
 
   @Patch()
   @UseGuards(CsrfGuard)
@@ -45,6 +50,17 @@ export class AccountController {
     @Req() request: RequestWithAuth,
     @Body(new ZodValidationPipe(UpdateAccountSchema)) body: UpdateAccountInput,
   ): Promise<UserDto> {
-    return this.authService.updateDisplayName(request.currentUser!.id, body);
+    const updated = await this.authService.updateDisplayName(request.currentUser!.id, body);
+    await this.auditService.record({
+      actorUserId: updated.id,
+      actorType: updated.isOperator ? AuditActorType.OPERATOR : AuditActorType.USER,
+      actorLabel: updated.email,
+      action: 'ACCOUNT_UPDATED',
+      decision: AuditDecision.ALLOW,
+      outcome: AuditOutcome.SUCCEEDED,
+      summary: 'Updated account display name.',
+      correlationId: updated.id,
+    });
+    return updated;
   }
 }

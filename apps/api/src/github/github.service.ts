@@ -587,6 +587,15 @@ export class GitHubService {
         },
       });
 
+      await this.prisma.projectAutomationRule.updateMany({
+        where: { projectId, enabled: true },
+        data: {
+          paused: true,
+          pausedAt: now,
+          pauseReason: 'Project repository binding changed; review and resume push automation.',
+        },
+      });
+
       return this.toProjectRepositoryDto(saved);
     } catch (error) {
       throw this.mapGitHubError(error);
@@ -753,13 +762,33 @@ export class GitHubService {
     projectId: string,
   ): Promise<void> {
     await this.projectsService.findOneForOwner(userId, projectId);
-    await this.prisma.projectRepository.deleteMany({
-      where: { projectId },
+    await this.prisma.$transaction(async (tx) => {
+      await tx.projectRepository.deleteMany({
+        where: { projectId },
+      });
+      await tx.projectAutomationRule.updateMany({
+        where: { projectId, enabled: true },
+        data: {
+          enabled: false,
+          paused: true,
+          pausedAt: new Date(),
+          pauseReason: 'Repository disconnected from project.',
+        },
+      });
     });
   }
 
   async disconnectUserGitHub(userId: string): Promise<void> {
     await this.prisma.$transaction(async (tx) => {
+      await tx.projectAutomationRule.updateMany({
+        where: { project: { ownerId: userId }, enabled: true },
+        data: {
+          enabled: false,
+          paused: true,
+          pausedAt: new Date(),
+          pauseReason: 'GitHub App connection revoked.',
+        },
+      });
       await tx.projectRepository.deleteMany({
         where: { project: { ownerId: userId } },
       });

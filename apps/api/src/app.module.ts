@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { APP_FILTER, APP_INTERCEPTOR } from '@nestjs/core';
 import { ThrottlerModule } from '@nestjs/throttler';
+import { AuditModule } from './audit/audit.module';
 import { AuthModule } from './auth/auth.module';
 import { AllExceptionsFilter } from './common/http-exception.filter';
 import { SafeLoggerInterceptor } from './common/safe-logger.interceptor';
@@ -9,9 +10,13 @@ import { CryptoModule } from './crypto/crypto.module';
 import { DeploymentsModule } from './deployments/deployments.module';
 import { GitHubModule } from './github/github.module';
 import { HealthModule } from './health/health.module';
+import { InfraModule } from './infra/infra.module';
+import { NotificationsModule } from './notifications/notifications.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { ProjectsModule } from './projects/projects.module';
 import { QueueModule } from './queue/queue.module';
+import { RequestMetricsInterceptor } from './telemetry/request-metrics.interceptor';
+import { TelemetryModule } from './telemetry/telemetry.module';
 
 @Module({
   imports: [
@@ -31,8 +36,12 @@ import { QueueModule } from './queue/queue.module';
     QueueModule,
     AuthModule,
     ProjectsModule,
+    AuditModule,
+    NotificationsModule,
     GitHubModule,
     DeploymentsModule,
+    InfraModule,
+    TelemetryModule,
     HealthModule,
   ],
   providers: [
@@ -43,6 +52,10 @@ import { QueueModule } from './queue/queue.module';
     {
       provide: APP_INTERCEPTOR,
       useClass: SafeLoggerInterceptor,
+    },
+    {
+      provide: APP_INTERCEPTOR,
+      useClass: RequestMetricsInterceptor,
     },
   ],
 })
