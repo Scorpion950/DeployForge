@@ -208,7 +208,7 @@ services:
       start_period: 5s
 
   gateway:
-    image: nginx:1.27-alpine
+    image: nginx:stable-alpine
     restart: unless-stopped
     logging: *staging-logging
     ports:
@@ -231,7 +231,7 @@ services:
       start_period: 5s
 
   app-gateway:
-    image: nginx:1.27-alpine
+    image: nginx:stable-alpine
     restart: unless-stopped
     logging: *staging-logging
     ports:
