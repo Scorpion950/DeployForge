@@ -85,27 +85,30 @@ export function ProjectDetailPage() {
 
   const sessionQuery = useSessionQuery();
   const isAuthenticated = Boolean(sessionQuery.data);
-  const projectQuery = useProjectQuery(id, isAuthenticated);
+  const updateMutation = useUpdateProjectMutation(id || '');
+  const deleteMutation = useDeleteProjectMutation(id || '');
+  const isProjectActive = isAuthenticated && !deleteMutation.isSuccess;
+  const projectQuery = useProjectQuery(id, isProjectActive);
   const githubStatusQuery = useGitHubStatusQuery(isAuthenticated);
-  const repoQuery = useProjectRepositoryQuery(id || '', isAuthenticated && Boolean(projectQuery.data));
+  const repoQuery = useProjectRepositoryQuery(id || '', isProjectActive && Boolean(projectQuery.data));
 
   const [target, setTarget] = useState<DeployTarget>('LOCAL');
   const configQuery = useProjectConfigQuery(
     id || '',
     target,
-    isAuthenticated && Boolean(projectQuery.data),
+    isProjectActive && Boolean(projectQuery.data),
   );
   const runsQuery = useDeploymentRunsQuery(
     id || '',
-    isAuthenticated && Boolean(projectQuery.data),
+    isProjectActive && Boolean(projectQuery.data),
   );
   const runtimeQuery = useProjectRuntimeQuery(
     id || '',
-    isAuthenticated && Boolean(projectQuery.data),
+    isProjectActive && Boolean(projectQuery.data),
   );
   const infraQuery = useProjectInfraQuery(
     id || '',
-    isAuthenticated && Boolean(projectQuery.data),
+    isProjectActive && Boolean(projectQuery.data),
   );
 
   // Preserve unsaved configuration and variable form drafts across tab changes
@@ -126,9 +129,6 @@ export function ProjectDetailPage() {
     }
     setSearchParams(next, { replace: true });
   }
-
-  const updateMutation = useUpdateProjectMutation(id || '');
-  const deleteMutation = useDeleteProjectMutation(id || '');
 
   const [isEditing, setIsEditing] = useState(false);
   const [name, setName] = useState('');

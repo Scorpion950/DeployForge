@@ -178,9 +178,10 @@ export function useDeleteProjectMutation(id: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: () => api.deleteProject(id),
-    onSuccess: () => {
+    onSuccess: async () => {
+      await queryClient.cancelQueries({ queryKey: queryKeys.project(id) });
       queryClient.removeQueries({ queryKey: queryKeys.project(id) });
-      void queryClient.invalidateQueries({ queryKey: queryKeys.projects });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.projects, exact: true });
     },
   });
 }
