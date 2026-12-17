@@ -179,13 +179,21 @@ async function verifyStagingSmoke(manifest, env) {
     throw new Error(`Staging UI JS asset ${assetMatch[1]} returned HTTP ${assetRes.status}.`);
   }
 
-  // 3. Staging Redis worker heartbeat check
-  const hbRaw = await composeCmd(
-    ['exec', '-T', 'redis', 'redis-cli', 'GET', 'df:worker:heartbeat'],
-    env,
-    10_000,
-  );
-  if (!hbRaw.stdout || hbRaw.stdout.includes('(nil)')) {
+  // 3. Staging Redis worker heartbeat check (allow brief startup settling after compose up)
+  let workerHeartbeatFound = false;
+  for (let i = 0; i < 8; i += 1) {
+    const hbRaw = await composeCmd(
+      ['exec', '-T', 'redis', 'redis-cli', 'GET', 'df:worker:heartbeat'],
+      env,
+      10_000,
+    ).catch(() => ({ stdout: '' }));
+    if (hbRaw.stdout && !hbRaw.stdout.includes('(nil)') && hbRaw.stdout.trim().length > 0) {
+      workerHeartbeatFound = true;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  if (!workerHeartbeatFound) {
     throw new Error('Staging worker heartbeat key is missing in isolated staging Redis.');
   }
 
@@ -219,9 +227,29 @@ async function verifyStagingSmoke(manifest, env) {
   // 5. Disposable authenticated project workflow against staging API (cleanup in finally)
   const smokeEmail = `stg-smoke-${crypto.randomUUID().slice(0, 8)}@deployforge.test`;
   const smokePass = `StgSmoke-${crypto.randomUUID()}-Aa1!`;
+  const preCsrfRes = await fetch(`${STAGING_GATEWAY_URL}/api/v1/auth/csrf`, {
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!preCsrfRes.ok) {
+    throw new Error(`Staging pre-auth CSRF endpoint failed (HTTP ${preCsrfRes.status}).`);
+  }
+  const preCookies = (preCsrfRes.headers.getSetCookie?.() ?? [])
+    .map((c) => c.split(';')[0])
+    .join('; ');
+  const preCsrfPayload = await preCsrfRes.json();
+  const preCsrfToken = String(preCsrfPayload.csrfToken || '');
+  if (!preCookies || !preCsrfToken) {
+    throw new Error('Staging CSRF initialization did not return cookie and token.');
+  }
+
   const signupRes = await fetch(`${STAGING_GATEWAY_URL}/api/v1/auth/signup`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Origin: STAGING_GATEWAY_URL },
+    headers: {
+      'Content-Type': 'application/json',
+      Origin: STAGING_GATEWAY_URL,
+      Cookie: preCookies,
+      'x-csrf-token': preCsrfToken,
+    },
     body: JSON.stringify({
       email: smokeEmail,
       password: smokePass,
@@ -233,41 +261,56 @@ async function verifyStagingSmoke(manifest, env) {
     throw new Error(`Staging authenticated smoke signup failed (HTTP ${signupRes.status}).`);
   }
   const cookies = signupRes.headers.getSetCookie?.() ?? [];
+  const signupBody = await signupRes.json();
   const cookieHeader = cookies.map((c) => c.split(';')[0]).join('; ');
-  const csrfMatch = /df_csrf=([^;]+)/.exec(cookieHeader);
-  const csrfToken = csrfMatch ? decodeURIComponent(csrfMatch[1]) : '';
+  const csrfToken = String(signupBody.csrfToken || preCsrfToken);
   if (!cookieHeader || !csrfToken) {
     throw new Error('Staging signup did not return session and CSRF cookies.');
   }
 
-  const createProjRes = await fetch(`${STAGING_GATEWAY_URL}/api/v1/projects`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Origin: STAGING_GATEWAY_URL,
-      Cookie: cookieHeader,
-      'x-csrf-token': csrfToken,
-    },
-    body: JSON.stringify({
-      name: `stg-smoke-${crypto.randomUUID().slice(0, 6)}`,
-      description: 'Disposable staging verification project',
-    }),
-    signal: AbortSignal.timeout(8000),
-  });
-  if (!createProjRes.ok) {
-    throw new Error(`Staging authenticated project creation failed (HTTP ${createProjRes.status}).`);
+  let createdProjId = null;
+  try {
+    const createProjRes = await fetch(`${STAGING_GATEWAY_URL}/api/v1/projects`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: STAGING_GATEWAY_URL,
+        Cookie: cookieHeader,
+        'x-csrf-token': csrfToken,
+      },
+      body: JSON.stringify({
+        name: `stg-smoke-${crypto.randomUUID().slice(0, 6)}`,
+        description: 'Disposable staging verification project',
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!createProjRes.ok) {
+      throw new Error(`Staging authenticated project creation failed (HTTP ${createProjRes.status}).`);
+    }
+    const createdProj = await createProjRes.json();
+    createdProjId = createdProj.id;
+  } finally {
+    if (createdProjId) {
+      await fetch(`${STAGING_GATEWAY_URL}/api/v1/projects/${createdProjId}`, {
+        method: 'DELETE',
+        headers: {
+          Origin: STAGING_GATEWAY_URL,
+          Cookie: cookieHeader,
+          'x-csrf-token': csrfToken,
+        },
+        signal: AbortSignal.timeout(8000),
+      }).catch(() => undefined);
+    }
+    await fetch(`${STAGING_GATEWAY_URL}/api/v1/auth/logout`, {
+      method: 'POST',
+      headers: {
+        Origin: STAGING_GATEWAY_URL,
+        Cookie: cookieHeader,
+        'x-csrf-token': csrfToken,
+      },
+      signal: AbortSignal.timeout(5000),
+    }).catch(() => undefined);
   }
-  const createdProj = await createProjRes.json();
-
-  await fetch(`${STAGING_GATEWAY_URL}/api/v1/projects/${createdProj.id}`, {
-    method: 'DELETE',
-    headers: {
-      Origin: STAGING_GATEWAY_URL,
-      Cookie: cookieHeader,
-      'x-csrf-token': csrfToken,
-    },
-    signal: AbortSignal.timeout(8000),
-  }).catch(() => undefined);
 
   return { readyRes, verifiedAt: new Date().toISOString() };
 }
@@ -450,8 +493,28 @@ function readJsonBody(req) {
   });
 }
 
+export function isAllowedDeployerRemoteAddress(remoteAddress) {
+  const addr = String(remoteAddress || '').trim().toLowerCase();
+  if (!addr) return false;
+  const ipv4 = addr.startsWith('::ffff:') ? addr.slice(7) : addr;
+  if (ipv4 === '::1' || ipv4 === '127.0.0.1' || ipv4.startsWith('127.')) return true;
+  if (ipv4.startsWith('10.') || ipv4.startsWith('192.168.')) return true;
+  const m172 = /^172\.(\d+)\./.exec(ipv4);
+  if (m172) {
+    const second = Number(m172[1]);
+    return second >= 16 && second <= 31;
+  }
+  return false;
+}
+
 export function createStagingDeployerServer() {
   return http.createServer(async (req, res) => {
+    if (!isAllowedDeployerRemoteAddress(req.socket?.remoteAddress)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Forbidden: staging deployer accepts local/internal bridge callers only.' }));
+      return;
+    }
+
     if (req.method === 'GET' && req.url === '/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true, target: 'deployforge-platform-staging' }));

@@ -49,11 +49,13 @@ export interface UserDto {
 export interface AuthSessionResponseDto {
   user: UserDto;
   csrfToken: string;
+  csrfCookieName?: string;
   expiresAt: string;
 }
 
 export interface CsrfResponseDto {
   csrfToken: string;
+  csrfCookieName?: string;
 }
 
 export interface MessageResponseDto {

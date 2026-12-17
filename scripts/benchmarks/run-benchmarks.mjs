@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -65,6 +67,39 @@ async function measureApiReadinessLatency() {
   };
 }
 
+function probeUrl(targetUrl, hostHeader, timeoutMs = 2000) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(targetUrl);
+    const client = parsed.protocol === 'https:' ? https : http;
+    const req = client.request(
+      parsed,
+      {
+        method: 'GET',
+        headers: hostHeader ? { Host: hostHeader } : undefined,
+        timeout: timeoutMs,
+      },
+      (res) => {
+        res.resume();
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            ok: (res.statusCode ?? 0) >= 200 && (res.statusCode ?? 0) < 400,
+            releaseMarker:
+              typeof res.headers['x-deployforge-release'] === 'string'
+                ? res.headers['x-deployforge-release']
+                : null,
+          });
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('Request timed out'));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
 async function measureAppProbes() {
   if (!APP_URL) {
     return {
@@ -80,17 +115,14 @@ async function measureAppProbes() {
     const ts = Date.now();
     const start = performance.now();
     try {
-      const res = await fetch(APP_URL, {
-        headers: APP_HOST ? { Host: APP_HOST } : undefined,
-        signal: AbortSignal.timeout(2000),
-      });
+      const res = await probeUrl(APP_URL, APP_HOST, 2000);
       const ok = res.ok;
       const ms = Number((performance.now() - start).toFixed(2));
       samples.push({
         observedAt: new Date(ts).toISOString(),
         ok,
         status: res.status,
-        releaseMarker: res.headers.get('x-deployforge-release') || null,
+        releaseMarker: res.releaseMarker,
         durationMs: ms,
       });
       if (!ok) {

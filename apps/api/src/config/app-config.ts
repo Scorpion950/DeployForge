@@ -147,7 +147,7 @@ export function loadAppConfig(): AppConfig {
 
   const appOrigins = parseAllowedOrigins(rawOrigins);
 
-  const cookieSecureEnv = process.env.COOKIE_SECURE;
+  const cookieSecureEnv = process.env.COOKIE_SECURE ?? process.env.AUTH_COOKIE_SECURE;
   const cookieSecure =
     cookieSecureEnv !== undefined
       ? cookieSecureEnv.toLowerCase() === 'true'

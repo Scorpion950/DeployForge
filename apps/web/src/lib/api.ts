@@ -87,6 +87,7 @@ const API_BASE_URL =
 export const APP_NAME = import.meta.env.VITE_APP_NAME || 'DeployForge';
 
 let cachedCsrfToken: string | null = null;
+let cachedCsrfCookieName: string | null = null;
 
 export class ApiClientError extends Error {
   readonly statusCode: number;
@@ -113,15 +114,20 @@ function readCookie(name: string): string | null {
   return match ? decodeURIComponent(match[1]) : null;
 }
 
-export function setCachedCsrfToken(token: string | null): void {
+export function setCachedCsrfToken(token: string | null, cookieName?: string): void {
   cachedCsrfToken = token;
+  if (cookieName) {
+    cachedCsrfCookieName = cookieName;
+  }
 }
 
 async function ensureCsrfToken(): Promise<string> {
-  const fromCookie = readCookie('df_csrf');
-  if (fromCookie) {
-    cachedCsrfToken = fromCookie;
-    return fromCookie;
+  if (cachedCsrfCookieName) {
+    const fromCookie = readCookie(cachedCsrfCookieName);
+    if (fromCookie) {
+      cachedCsrfToken = fromCookie;
+      return fromCookie;
+    }
   }
   if (cachedCsrfToken) {
     return cachedCsrfToken;
@@ -136,6 +142,9 @@ async function ensureCsrfToken(): Promise<string> {
   }
   const data = (await response.json()) as CsrfResponseDto;
   cachedCsrfToken = data.csrfToken;
+  if (data.csrfCookieName) {
+    cachedCsrfCookieName = data.csrfCookieName;
+  }
   return data.csrfToken;
 }
 
@@ -193,7 +202,7 @@ export const api = {
   async getSession(): Promise<AuthSessionResponseDto | null> {
     try {
       const session = await apiFetch<AuthSessionResponseDto>('/auth/session');
-      setCachedCsrfToken(session.csrfToken);
+      setCachedCsrfToken(session.csrfToken, session.csrfCookieName);
       return session;
     } catch (error) {
       if (error instanceof ApiClientError && error.statusCode === 401) {
@@ -209,7 +218,7 @@ export const api = {
       method: 'POST',
       body: input,
     });
-    setCachedCsrfToken(session.csrfToken);
+    setCachedCsrfToken(session.csrfToken, session.csrfCookieName);
     return session;
   },
 
@@ -218,7 +227,7 @@ export const api = {
       method: 'POST',
       body: input,
     });
-    setCachedCsrfToken(session.csrfToken);
+    setCachedCsrfToken(session.csrfToken, session.csrfCookieName);
     return session;
   },
 

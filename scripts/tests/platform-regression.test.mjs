@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { isAllowedDeployerRemoteAddress } from '../../staging-deployer/server.mjs';
 import {
   REQUIRED_RELEASE_COMPONENTS,
   evaluateTrivyGateReports,
@@ -285,12 +286,38 @@ function testTrivyGateCompletenessAndRawDigestChecks() {
   );
 }
 
+function testStagingIsolationAndDeployerGuards() {
+  assert.equal(isAllowedDeployerRemoteAddress('127.0.0.1'), true);
+  assert.equal(isAllowedDeployerRemoteAddress('::1'), true);
+  assert.equal(isAllowedDeployerRemoteAddress('::ffff:172.19.0.4'), true);
+  assert.equal(isAllowedDeployerRemoteAddress('192.168.65.254'), true);
+  assert.equal(isAllowedDeployerRemoteAddress('8.8.8.8'), false);
+  assert.equal(isAllowedDeployerRemoteAddress('::ffff:203.0.113.10'), false);
+
+  const stagingEnvExample = readText('.env.staging.example');
+  assert.ok(stagingEnvExample.includes('COOKIE_SECURE=false'), '.env.staging.example must set COOKIE_SECURE=false');
+  assert.ok(
+    stagingEnvExample.includes('SESSION_COOKIE_NAME=df_staging_session'),
+    '.env.staging.example must set isolated SESSION_COOKIE_NAME=df_staging_session',
+  );
+  assert.ok(
+    stagingEnvExample.includes('CSRF_COOKIE_NAME=df_staging_csrf'),
+    '.env.staging.example must set isolated CSRF_COOKIE_NAME=df_staging_csrf',
+  );
+
+  const stgGatewayConf = readText('nginx/staging-app-gateway.conf');
+  for (const name of ['df_session', 'df_csrf', 'df_staging_session', 'df_staging_csrf']) {
+    assert.ok(stgGatewayConf.includes(name), `nginx/staging-app-gateway.conf must strip ${name}`);
+  }
+}
+
 async function main() {
   await testDatabaseGeneratedClientPackaging();
   testDockerfilesHaveNoLegacyPrismaDotDirHack();
   testLfLineEndings();
   testVersionAndBranchAlignment();
   testTrivyGateCompletenessAndRawDigestChecks();
+  testStagingIsolationAndDeployerGuards();
   console.log('platform-regression.test.mjs: all assertions passed');
 }
 

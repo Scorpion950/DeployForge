@@ -97,6 +97,19 @@ if ((Test-Path $envStagingExamplePath -PathType Leaf) -and -not (Test-Path $envS
     else { $line }
   }
   [System.IO.File]::WriteAllText($envStagingPath, (($updatedStgLines -join "`n") + "`n"), $utf8NoBom)
+} elseif (Test-Path $envStagingPath -PathType Leaf) {
+  $stgExisting = [System.IO.File]::ReadAllLines($envStagingPath, $utf8NoBom)
+  $stgHas = @{}
+  foreach ($line in $stgExisting) {
+    if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$') { $stgHas[$Matches[1]] = $Matches[2] }
+  }
+  $stgMissing = @()
+  if (-not $stgHas.ContainsKey('COOKIE_SECURE')) { $stgMissing += 'COOKIE_SECURE=false' }
+  if (-not $stgHas.ContainsKey('SESSION_COOKIE_NAME')) { $stgMissing += 'SESSION_COOKIE_NAME=df_staging_session' }
+  if (-not $stgHas.ContainsKey('CSRF_COOKIE_NAME')) { $stgMissing += 'CSRF_COOKIE_NAME=df_staging_csrf' }
+  if ($stgMissing.Count -gt 0) {
+    [System.IO.File]::WriteAllText($envStagingPath, (($stgExisting + $stgMissing -join "`n") + "`n"), $utf8NoBom)
+  }
 }
 
 if (-not (Test-Path $envDevPath)) {

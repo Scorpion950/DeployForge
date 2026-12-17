@@ -8,6 +8,7 @@ import {
   slugifyProjectName,
 } from '@deployforge/contracts';
 import { AuthService } from '../src/auth/auth.service';
+import { loadAppConfig } from '../src/config/app-config';
 import { CryptoService } from '../src/crypto/crypto.service';
 import { HealthController } from '../src/health/health.controller';
 import type { PrismaService } from '../src/prisma/prisma.service';
@@ -110,5 +111,27 @@ describe('DeployForge contracts & core unit checks', () => {
     await expect(controller.getReady()).rejects.toBeInstanceOf(
       ServiceUnavailableException,
     );
+  });
+
+  it('honors custom staging cookie names and AUTH_COOKIE_SECURE fallback in loadAppConfig', () => {
+    const prevEnv = { ...process.env };
+    try {
+      process.env.NODE_ENV = 'production';
+      process.env.APP_ORIGIN = 'http://localhost:9081,http://127.0.0.1:9081';
+      process.env.SESSION_SECRET = '0123456789abcdef0123456789abcdef';
+      process.env.APP_ENCRYPTION_KEY =
+        '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+      delete process.env.COOKIE_SECURE;
+      process.env.AUTH_COOKIE_SECURE = 'false';
+      process.env.SESSION_COOKIE_NAME = 'df_staging_session';
+      process.env.CSRF_COOKIE_NAME = 'df_staging_csrf';
+
+      const cfg = loadAppConfig();
+      expect(cfg.cookieSecure).toBe(false);
+      expect(cfg.sessionCookieName).toBe('df_staging_session');
+      expect(cfg.csrfCookieName).toBe('df_staging_csrf');
+    } finally {
+      process.env = prevEnv;
+    }
   });
 });

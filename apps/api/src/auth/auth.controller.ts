@@ -75,7 +75,7 @@ export class AuthController {
       path: '/',
     });
 
-    return { csrfToken };
+    return { csrfToken, csrfCookieName: config.csrfCookieName };
   }
 
   @Post('signup')
@@ -109,7 +109,10 @@ export class AuthController {
       summary: 'New developer account created and signed in.',
       correlationId: result.response.user.id,
     });
-    return result.response;
+    return {
+      ...result.response,
+      csrfCookieName: loadAppConfig().csrfCookieName,
+    };
   }
 
   @Post('login')
@@ -144,7 +147,10 @@ export class AuthController {
         summary: 'Account signed in successfully.',
         correlationId: result.response.user.id,
       });
-      return result.response;
+      return {
+        ...result.response,
+        csrfCookieName: loadAppConfig().csrfCookieName,
+      };
     } catch (err) {
       await this.auditService.record({
         actorType: AuditActorType.USER,
@@ -185,6 +191,7 @@ export class AuthController {
     return {
       user: this.authService.toUserDto(user),
       csrfToken: session.csrfToken,
+      csrfCookieName: config.csrfCookieName,
       expiresAt: session.expiresAt.toISOString(),
     };
   }

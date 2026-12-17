@@ -71,6 +71,7 @@ switch ($Group) {
     $env:APP_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
     $env:CREDENTIAL_ENCRYPTION_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
     $env:AUTH_COOKIE_SECURE = 'false'
+    $env:COOKIE_SECURE = 'false'
     $env:APP_ORIGIN = 'http://localhost:9081,http://127.0.0.1:9081'
     $env:INFRA_OPERATOR_EMAILS = 'operator@deployforge.test'
     $env:INFRA_AWS_ENABLED = 'false'
@@ -108,6 +109,12 @@ switch ($Group) {
   }
 
   'ReleaseSuite' {
+    node scripts/tests/platform-regression.test.mjs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    node scripts/tests/chrome-cleanup.test.mjs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    if (Test-Path -LiteralPath (Join-Path $repoRoot '.env.staging') -PathType Leaf) {
+      docker compose --env-file .env.staging -f compose.staging.yaml config --quiet
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
     pnpm lint; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     pnpm typecheck; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     pnpm build; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -137,6 +144,18 @@ switch ($Group) {
     if (-not $AllowAwsExternal) {
       Write-Host 'BLOCKED: AWS external acceptance is off by default. Pass -AllowAwsExternal after signing in via scripts/aws/login.ps1 and enabling opt-in profiles in .env.dev.'
       exit 2
+    }
+    $awsConfig = Join-Path $repoRoot '.local-secrets\aws-session\config'
+    $awsCreds = Join-Path $repoRoot '.local-secrets\aws-session\credentials'
+    if (-not (Test-Path -LiteralPath $awsConfig -PathType Leaf) -or -not (Test-Path -LiteralPath $awsCreds -PathType Leaf)) {
+      Write-Host 'BLOCKED: Missing scoped AWS session files under .local-secrets\aws-session. Sign in first via scripts/aws/login.ps1.'
+      exit 2
+    }
+    $tfBin = Get-Command terraform -ErrorAction SilentlyContinue
+    if ($tfBin) {
+      Write-Host 'Validating Terraform formatting offline...'
+      terraform -chdir="$repoRoot/infra/terraform" fmt -check -recursive
+      if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
     Write-Host 'Validate Terraform config and AWS tests before live ap-south-1 Infrastructure workflow:'
     pnpm --filter @deployforge/infra-worker test
