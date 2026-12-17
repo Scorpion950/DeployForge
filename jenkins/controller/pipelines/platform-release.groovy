@@ -333,15 +333,14 @@ NODE_EOF
                         REL_TAG="rel-${SHORT_SHA}-b${BUILD_NUMBER}"
 
                         for COMP in $(jq -r '.images | keys[]' "${WORKSPACE}/release-manifest.json"); do
-                            EXPECTED_DIGEST=$(jq -r ".images[\\"${COMP}\\"].digest" "${WORKSPACE}/release-manifest.json")
+                            EXPECTED_DIGEST=$(jq -r --arg comp "${COMP}" '.images[$comp].digest' "${WORKSPACE}/release-manifest.json")
                             SRC_REF="docker://${REGISTRY_HOST}/df-platform-quarantine/${COMP}@${EXPECTED_DIGEST}"
                             DST_REF="docker://${REGISTRY_HOST}/df-platform-release/${COMP}:${REL_TAG}"
 
                             echo "[DF_PLATFORM] Promoting immutable digest ${EXPECTED_DIGEST} -> ${DST_REF}"
                             skopeo copy --all --src-tls-verify=false --dest-tls-verify=false "${SRC_REF}" "${DST_REF}"
 
-                            DEST_RAW=$(skopeo inspect --raw --tls-verify=false "docker://${REGISTRY_HOST}/df-platform-release/${COMP}:${REL_TAG}")
-                            DEST_DIGEST="sha256:$(printf '%s' "${DEST_RAW}" | sha256sum | awk '{print $1}')"
+                            DEST_DIGEST="sha256:$(skopeo inspect --raw --tls-verify=false "docker://${REGISTRY_HOST}/df-platform-release/${COMP}:${REL_TAG}" | sha256sum | awk '{print $1}')"
                             if [ "${DEST_DIGEST}" != "${EXPECTED_DIGEST}" ]; then
                                 echo "Digest verification mismatch after publication for ${COMP}: expected ${EXPECTED_DIGEST}, got ${DEST_DIGEST}" >&2
                                 exit 1

@@ -323,7 +323,6 @@ export function WorkspacePage() {
                 project,
                 repoLabel,
                 branchLabel,
-                runtime,
                 latestRun,
                 summary,
                 observedState,
