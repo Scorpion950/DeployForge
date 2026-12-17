@@ -10,7 +10,8 @@ COPY --from=moby/buildkit:v0.21.0-rootless /usr/bin/buildctl /usr/local/bin/buil
 COPY --from=aquasec/trivy:0.60.0 /usr/local/bin/trivy /usr/local/bin/trivy
 
 COPY jenkins/agent/entrypoint.sh /usr/local/bin/df-agent-entrypoint.sh
-RUN chmod +x /usr/local/bin/df-agent-entrypoint.sh \
+RUN sed -i 's/\r$//' /usr/local/bin/df-agent-entrypoint.sh \
+  && chmod 0755 /usr/local/bin/df-agent-entrypoint.sh \
   && mkdir -p /var/cache/trivy /home/jenkins/agent \
   && chown -R jenkins:jenkins /var/cache/trivy /home/jenkins/agent
 

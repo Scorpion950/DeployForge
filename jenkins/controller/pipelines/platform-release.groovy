@@ -110,7 +110,12 @@ pipeline {
                     pnpm --filter @deployforge/infra-worker exec vitest run test/infra-worker.spec.ts
                     pnpm --filter @deployforge/aws-runtime-worker exec vitest run test/cloudwatch-monitoring.spec.ts test/aws-rollback.spec.ts
                     pnpm --filter @deployforge/web exec vitest run
-                    node scripts/tests/upgrade-script.test.mjs
+                    if command -v pwsh >/dev/null 2>&1 || command -v powershell.exe >/dev/null 2>&1; then
+                        node scripts/tests/upgrade-script.test.mjs
+                    else
+                        node --check scripts/tests/upgrade-script.test.mjs
+                        echo "[DF_PLATFORM] Skipping Windows PowerShell upgrade-script test on Linux agent; syntax verified."
+                    fi
 
                     if [ "${DF_RUN_DB_INTEGRATION}" = "true" ]; then
                         if [ -z "${DF_CI_DATABASE_URL:-}" ] || [ -z "${DF_CI_REDIS_URL:-}" ]; then
