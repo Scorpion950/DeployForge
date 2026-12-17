@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,6 +9,7 @@ const execFileAsync = promisify(execFile);
 
 const repoRoot = path.resolve(import.meta.dirname, '../..');
 const scriptPath = path.join(repoRoot, 'scripts', 'setup', 'upgrade-local.ps1');
+const migrationsRoot = path.join(repoRoot, 'packages', 'database', 'prisma', 'migrations');
 
 function assert(cond, msg) {
   if (!cond) {
@@ -17,29 +19,55 @@ function assert(cond, msg) {
 
 async function run() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'df-upg test space-'));
-  const backupRoot = path.join(tmpDir, 'backup dir');
+  const backupRoot = path.join(tmpDir, 'backup dir with spaces');
   const logFile = path.join(tmpDir, 'cmd-calls.log');
 
-  // Mock node-based docker & curl shims so we test path quoting, command ordering, and fail-closed checks
+  const mockPayload = 'mock-binary-dump';
+  const mockPayloadSha = crypto.createHash('sha256').update(mockPayload).digest('hex');
+
   const mockDockerCmd = path.join(tmpDir, 'mock-docker.cmd');
   const mockDockerJs = path.join(tmpDir, 'mock-docker.mjs');
   const mockCurlCmd = path.join(tmpDir, 'mock-curl.cmd');
+  const mockCurlJs = path.join(tmpDir, 'mock-curl.mjs');
 
   fs.writeFileSync(
     mockDockerJs,
     `
 import fs from 'node:fs';
 const args = process.argv.slice(2);
-const stdinData = args.includes('sh') ? fs.readFileSync(0, 'utf8') : '';
-fs.appendFileSync(${JSON.stringify(logFile)}, args.join(' ') + (stdinData ? ' :: ' + stdinData.trim() : '') + '\\n');
-const full = args.join(' ') + ' ' + stdinData;
+const usesSh = args.includes('sh');
+let stdinBuf = Buffer.alloc(0);
+if (usesSh) {
+  stdinBuf = fs.readFileSync(0);
+  if (stdinBuf.includes(0x0d)) {
+    console.error('TEST_ERROR: CR (0x0d) byte found in stdin script');
+    process.exit(90);
+  }
+  if (stdinBuf.length >= 3 && stdinBuf[0] === 0xef && stdinBuf[1] === 0xbb && stdinBuf[2] === 0xbf) {
+    console.error('TEST_ERROR: UTF-8 BOM found in stdin script');
+    process.exit(91);
+  }
+}
+const stdinText = stdinBuf.toString('utf8');
+fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ args, stdinText }) + '\\n');
+const full = args.join(' ') + ' ' + stdinText;
+
 if (args.includes('ps') && args.includes('-q')) {
-  console.log('mock-pg-container-id');
+  if (args.includes('app-gateway')) {
+    console.log('mock-app-gateway-id');
+  } else {
+    console.log('mock-pg-container-id');
+  }
   process.exit(0);
 }
 if (full.includes('FROM _prisma_migrations')) {
   if (process.env.MOCK_FAILED_MIGRATION === '1') {
     console.log('0001_init,t\\n0013_bad,f');
+  } else if (process.env.MOCK_AFTER_MIGRATE === '1' || fs.existsSync(${JSON.stringify(path.join(tmpDir, '.migrated'))})) {
+    const migs = fs.readdirSync(${JSON.stringify(migrationsRoot)}, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && fs.existsSync(${JSON.stringify(migrationsRoot)} + '/' + d.name + '/migration.sql'))
+      .map((d) => d.name + ',t');
+    console.log(migs.join('\\n'));
   } else {
     console.log('0001_init,t\\n0012_aws_application_deployment,t');
   }
@@ -53,9 +81,12 @@ if (full.includes('FROM application_runtimes')) {
   console.log('demo-sample-app-6a337ed4.localhost');
   process.exit(0);
 }
-if (full.includes('ls -1 /repo/packages/database/prisma/migrations')) {
-  const migs = fs.readdirSync(${JSON.stringify(path.join(repoRoot, 'packages/database/prisma/migrations'))}).sort();
-  console.log(migs.join('\\n'));
+if (args.includes('find') && args.includes('/repo/packages/database/prisma/migrations')) {
+  const dirs = fs.readdirSync(${JSON.stringify(migrationsRoot)}, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && fs.existsSync(${JSON.stringify(migrationsRoot)} + '/' + d.name + '/migration.sql'))
+    .map((d) => '/repo/packages/database/prisma/migrations/' + d.name + '/migration.sql')
+    .sort();
+  console.log(dirs.join('\\n'));
   process.exit(0);
 }
 if (full.includes('pg_dump')) {
@@ -63,25 +94,51 @@ if (full.includes('pg_dump')) {
     console.error('pg_dump simulated error');
     process.exit(2);
   }
-  console.log('deadbeef'.repeat(8));
+  if (process.env.MOCK_SHA_MISMATCH === '1') {
+    console.log('${'deadbeef'.repeat(8)}');
+  } else {
+    console.log(${JSON.stringify(mockPayloadSha)});
+  }
   process.exit(0);
 }
 if (args.includes('cp')) {
   const dst = args[args.length - 1];
-  fs.mkdirSync(${JSON.stringify(backupRoot)}, { recursive: true });
   const parent = dst.slice(0, Math.max(dst.lastIndexOf('\\\\'), dst.lastIndexOf('/')));
   fs.mkdirSync(parent, { recursive: true });
-  fs.writeFileSync(dst, 'mock-binary-dump');
+  fs.writeFileSync(dst, ${JSON.stringify(mockPayload)});
+  process.exit(0);
+}
+if (args.includes('run') && args.includes('--no-deps') && args[args.length - 1] === 'migrate') {
+  fs.writeFileSync(${JSON.stringify(path.join(tmpDir, '.migrated'))}, '1');
   process.exit(0);
 }
 process.exit(0);
 `,
   );
+
+  fs.writeFileSync(
+    mockCurlJs,
+    `
+const args = process.argv.slice(2);
+const target = args[args.length - 1] || '';
+if (args.includes('-sSI')) {
+  console.log("HTTP/1.1 200 OK\\r\\nContent-Security-Policy: default-src 'self'\\r\\n");
+  process.exit(0);
+}
+if (target.includes('/api/v1/notifications/stream')) {
+  console.log('401');
+  process.exit(0);
+}
+console.log('200');
+process.exit(0);
+`,
+  );
+
   fs.writeFileSync(mockDockerCmd, `@echo off\r\nnode "${mockDockerJs}" %*\r\n`);
-  fs.writeFileSync(mockCurlCmd, `@echo off\r\necho Content-Security-Policy: default-src 'self'\r\n`);
+  fs.writeFileSync(mockCurlCmd, `@echo off\r\nnode "${mockCurlJs}" %*\r\n`);
 
   try {
-    // 1. Dry-run preflight works cleanly with spaces in backup path
+    // 1. Dry-run preflight & dry-run apply both work cleanly with spaces in BackupRoot
     const res1 = await execFileAsync(
       'powershell.exe',
       [
@@ -102,7 +159,32 @@ process.exit(0);
       ],
       { cwd: repoRoot },
     );
-    assert(res1.stdout.includes('pendingMigrations=[0013_blue_green_rollback_webhooks, 0014_security_audit_monitoring_cloudwatch]'), 'Preflight reports pending 0013 & 0014');
+    assert(
+      res1.stdout.includes('pendingMigrations=[0013_blue_green_rollback_webhooks, 0014_security_audit_monitoring_cloudwatch]'),
+      `Preflight should report pending 0013 & 0014, got: ${res1.stdout}`,
+    );
+
+    const dryApply = await execFileAsync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        scriptPath,
+        '-Mode',
+        'Apply',
+        '-BackupRoot',
+        backupRoot,
+        '-DryRun',
+        '-DockerBin',
+        mockDockerCmd,
+        '-CurlBin',
+        mockCurlCmd,
+      ],
+      { cwd: repoRoot },
+    );
+    assert(dryApply.stdout.includes('Local upgrade completed cleanly.'), `DryRun Apply should succeed cleanly, got: ${dryApply.stdout}`);
 
     // 2. Failed migration entry aborts Preflight (non-zero with explicit failed entry reason)
     let failedAborted = false;
@@ -129,9 +211,12 @@ process.exit(0);
       failedAborted = true;
       failedMsg = `${err?.stderr || ''}${err?.stdout || ''}`;
     }
-    assert(failedAborted && failedMsg.includes('failed or rolled-back entry'), `Failed entry in _prisma_migrations must abort upgrade explicitly, got: ${failedMsg}`);
+    assert(
+      failedAborted && failedMsg.includes('failed or rolled-back entry'),
+      `Failed entry in _prisma_migrations must abort upgrade explicitly, got: ${failedMsg}`,
+    );
 
-    // 3. Backup SHA mismatch aborts Apply before running migrate deploy
+    // 3. Backup SHA mismatch aborts Apply BEFORE migrate deploy, restores quiesced api & worker, and deletes upgrade.lock
     let backupMismatchAborted = false;
     let applyErrOutput = '';
     try {
@@ -153,17 +238,78 @@ process.exit(0);
           '-CurlBin',
           mockCurlCmd,
         ],
-        { cwd: repoRoot },
+        { cwd: repoRoot, env: { ...process.env, MOCK_SHA_MISMATCH: '1' } },
       );
     } catch (err) {
       backupMismatchAborted = true;
       applyErrOutput = `${err?.stderr || ''}\n${err?.stdout || ''}`;
     }
     assert(backupMismatchAborted, 'SHA-256 mismatch between container and host must abort Apply');
-    const callsBeforeAbort = fs.readFileSync(logFile, 'utf8');
-    assert(!callsBeforeAbort.includes('run --rm --no-deps migrate'), `migrate deploy must NOT execute when backup check fails. log=${callsBeforeAbort} err=${applyErrOutput}`);
-    assert(callsBeforeAbort.includes('build migrate runtime-runner api worker web'), `Images must build before quiescing. log=${callsBeforeAbort} err=${applyErrOutput}`);
-    assert(callsBeforeAbort.indexOf('stop api worker') > callsBeforeAbort.indexOf('ls -1 /repo/packages/database/prisma/migrations'), 'migrate image contents must be inspected before quiescing writers');
+    assert(!applyErrOutput.includes('TEST_ERROR: CR'), `No CRLF byte may reach Linux stdin: ${applyErrOutput}`);
+    assert(!fs.existsSync(path.join(backupRoot, 'upgrade.lock')), 'upgrade.lock must be cleaned up on failure');
+
+    const abortRecords = fs
+      .readFileSync(logFile, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    const abortCalls = abortRecords.map((r) => r.args.join(' '));
+    assert(
+      !abortCalls.some((c) => c.endsWith('run --rm --no-deps migrate')),
+      `migrate deploy must NOT execute when backup check fails. log=${abortCalls.join(' | ')}`,
+    );
+    assert(
+      abortCalls.some((c) => c.includes('build migrate runtime-runner api worker web')),
+      `Images must build before quiescing. log=${abortCalls.join(' | ')}`,
+    );
+    const findIdx = abortCalls.findIndex((c) => c.includes('--entrypoint find migrate'));
+    const stopIdx = abortCalls.findIndex((c) => c.endsWith('stop api worker'));
+    assert(findIdx >= 0 && stopIdx > findIdx, 'migrate image migration.sql check must use direct --entrypoint find before quiescing writers');
+    assert(
+      abortCalls.some((c) => c.endsWith('up -d --no-deps api worker')),
+      `api and worker must be restored if Apply aborts before migrate deploy. log=${abortCalls.join(' | ')}`,
+    );
+
+    // 4. Full happy Apply path with spaces in BackupRoot, strict LF+UTF8 stdin, matching SHA-256, and lock cleanup
+    fs.writeFileSync(logFile, '');
+    const applyOk = await execFileAsync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        scriptPath,
+        '-Mode',
+        'Apply',
+        '-BackupRoot',
+        backupRoot,
+        '-DockerBin',
+        mockDockerCmd,
+        '-CurlBin',
+        mockCurlCmd,
+      ],
+      { cwd: repoRoot },
+    );
+    assert(applyOk.stdout.includes('Verified 14 migration(s) in built migrate image'), `Expected 14 migrations verified: ${applyOk.stdout}`);
+    assert(applyOk.stdout.includes('Local upgrade completed cleanly.'), `Expected clean completion: ${applyOk.stdout}`);
+    assert(!fs.existsSync(path.join(backupRoot, 'upgrade.lock')), 'upgrade.lock must be cleaned up on success');
+
+    const okRecords = fs
+      .readFileSync(logFile, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    const okCalls = okRecords.map((r) => r.args.join(' '));
+    const backupRecord = okRecords.find((r) => r.stdinText.includes('pg_dump'));
+    assert(backupRecord && backupRecord.args.includes('-s') && !backupRecord.stdinText.includes('\r'), 'pg_dump sh -s script must use strict LF line endings');
+    assert(okCalls.some((c) => c.endsWith('run --rm --no-deps migrate')), 'migrate deploy should run once on pending migrations');
+    assert(okCalls.some((c) => c.includes('up -d --no-deps --wait --wait-timeout 120 runtime-runner api worker web')), 'runtime services should be recreated with --wait');
+    assert(okCalls.some((c) => c.endsWith('exec -T gateway nginx -t')), 'gateway nginx -t must execute');
+    assert(okCalls.some((c) => c.endsWith('exec -T app-gateway nginx -t')), 'app-gateway nginx -t must execute without recreating app-gateway');
+    assert(!okCalls.some((c) => c.includes('--force-recreate app-gateway')), 'app-gateway must never be force-recreated during control-plane upgrade');
 
     console.log('upgrade-script.test.mjs: all assertions passed');
   } finally {
