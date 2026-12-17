@@ -74,7 +74,7 @@ function buildValidManifest(
     manifestId: 'rel-111122223333-b12',
     buildId: 'jenkins-DeployForge-Platform-Release-12',
     commitSha: '1'.repeat(40),
-    branch: 'feat/platform-foundation',
+    branch: 'main',
     target: 'staging',
     composeProject: 'deployforge-platform-staging',
     status: 'PENDING_PROMOTION',
