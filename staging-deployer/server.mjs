@@ -229,14 +229,24 @@ async function verifyStagingSmoke(manifest, env) {
     if (!cid) {
       throw new Error(`Staging service "${svc}" has no running container ID.`);
     }
-    const inspectRes = await execCommand(
+    const containerInspect = await execCommand(
       'docker',
-      ['inspect', '--format', '{{.Image}}|{{json .RepoDigests}}', cid],
+      ['inspect', '--format', '{{.Image}}|{{.Config.Image}}', cid],
       { timeoutMs: 10_000 },
     );
-    const [, digestsJson] = inspectRes.stdout.trim().split('|');
-    const repoDigests = JSON.parse(digestsJson || '[]');
-    const matched = Array.isArray(repoDigests) && repoDigests.some((d) => String(d).endsWith(`@${imgEntry.digest}`));
+    const [imageId, configImage] = containerInspect.stdout.trim().split('|');
+    if (!imageId) {
+      throw new Error(`Staging container "${svc}" reported no backing image ID.`);
+    }
+    const imageInspect = await execCommand(
+      'docker',
+      ['image', 'inspect', '--format', '{{json .RepoDigests}}', imageId],
+      { timeoutMs: 10_000 },
+    );
+    const repoDigests = JSON.parse(imageInspect.stdout.trim() || '[]');
+    const matched =
+      (Array.isArray(repoDigests) && repoDigests.some((d) => String(d).endsWith(`@${imgEntry.digest}`))) ||
+      (typeof configImage === 'string' && configImage.endsWith(`@${imgEntry.digest}`));
     if (!matched) {
       throw new Error(`Staging container "${svc}" digest does not match manifest digest ${imgEntry.digest}.`);
     }
